@@ -34,7 +34,7 @@ const transitionTo = (update) => {
   });
 };
 
-const formatRange = (roll) => `${roll.timeStart} — ${roll.timeEnd}`;
+const formatRange = (roll) => [roll.timeStart, roll.timeEnd].filter(Boolean).join(" — ") || "材料暂无日期";
 
 export function NarrativePage() {
   const [createOpen, setCreateOpen] = useState(false);
@@ -209,6 +209,7 @@ export function NarrativePage() {
       setPreviewMode(mode);
       setMaterialIds(result.proposed_material_ids);
       setPreviewSeal(result);
+      if (result.material_scope === "cleanup_only") setSaveMessage("本次只移除失效材料。确认保存后生效，原正文保留。");
       return result;
     } catch (error) {
       setPreviewError((error.message || "没有生成这次预览。")

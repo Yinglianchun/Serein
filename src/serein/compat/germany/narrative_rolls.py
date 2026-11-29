@@ -756,24 +756,6 @@ class NarrativeRollStore:
         linked_diary_ids = [item for item in self.source_diary_ids(exact_document, source_diary_ids) if item not in safe_excluded_diary_ids]
         linked_darkroom_ids = [item for item in self.source_darkroom_ids(exact_document, source_darkroom_ids) if item not in safe_excluded_darkroom_ids]
         linked_upload_ids = [item for item in self.source_upload_ids(exact_document, source_upload_ids) if item not in safe_excluded_upload_ids]
-        if (
-            len(linked_scene_ids)
-            + len(linked_event_ids)
-            + len(linked_diary_ids)
-            + len(linked_darkroom_ids)
-            + len(linked_upload_ids)
-            < 2
-        ):
-            return {
-                "status": "invalid",
-                "reason": (
-                    "at_least_two_source_scenes_required"
-                    if not linked_event_ids
-                    else "at_least_two_sources_required"
-                ),
-                "narrative_id": safe_id,
-            }
-
         requested_arc_key = str(arc_key or "").strip()
         if requested_arc_key and not normalize_arc_key(requested_arc_key):
             return {
@@ -890,6 +872,13 @@ class NarrativeRollStore:
                 "current_revision": current_revision,
             }
 
+
+        count = sum(map(len, (linked_scene_ids, linked_event_ids, linked_diary_ids, linked_darkroom_ids, linked_upload_ids)))
+        if current and not count:
+            return {"status": "invalid", "reason": "at_least_one_narrative_material_required", "narrative_id": safe_id}
+        if not current and count < 2:
+            return {"status": "invalid", "reason": "at_least_two_sources_required" if linked_event_ids
+                    else "at_least_two_source_scenes_required", "narrative_id": safe_id}
 
         current_arc_key = normalize_arc_key((current or {}).get("arc_key"))
         safe_arc_key = normalize_arc_key(requested_arc_key) or current_arc_key

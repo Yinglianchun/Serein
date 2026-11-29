@@ -72,3 +72,33 @@ test('empty live shelf stays empty; offline and invalid responses remain visible
     await assert.rejects(loadNarrativeRolls(), /网络中断.*尚未确认结果/);
   } finally { globalThis.fetch = original; }
 });
+
+
+test('book shelf resolves Event IDs in batches and distinguishes deletion from read failures', async (t) => {
+  const previousEnv = process.env;
+  process.env = { ...previousEnv, SEREIN_MEMORY_URL: 'http://fixture.invalid',
+    SEREIN_MEMORY_TOKEN: 'fixture', SEREIN_MEMORY_TOKEN_FILE: '' };
+  t.after(() => { process.env = previousEnv; });
+  const ids = Array.from({ length: 501 }, (_, i) => 'event_' + String(i).padStart(24, '0'));
+  const batches = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const path = new URL(url);
+    if (path.pathname === '/api/narrative-rolls') {
+      const book = path.searchParams.get('narrative_id');
+      if (!book) return Response.json({items:[{narrative_id:'first'},{narrative_id:'second'}]});
+      return Response.json({narrative_id:book, linked_event_ids:book==='first' ? ids.slice(0,500) : [ids[0],ids[500]]});
+    }
+    assert.equal(path.pathname, '/api/fact-events/read-many');
+    const batch = JSON.parse(options.body).item_ids;
+    batches.push(batch.length);
+    if (batch.length === 1) return new Response('', {status:503});
+    return Response.json({items:[{item_id:ids[1],status:'archived',title:'旧材料'},
+      {item_id:ids[2],status:'active',title:''}], deleted_item_ids:[ids[0]]});
+  });
+  const {readLiveNarratives} = await import('../vite.config.mjs');
+  const {items} = await readLiveNarratives();
+  assert.deepEqual(batches,[500,1]);
+  assert.deepEqual(items[0].source_ledger.slice(0,4).map(row=>row.status), ['deleted','archived','active','missing']);
+  assert.equal(items[0].source_ledger[2].title,'未命名的 Event');
+  assert.deepEqual(items[1].source_ledger.map(row=>row.status), ['deleted','unavailable']);
+});

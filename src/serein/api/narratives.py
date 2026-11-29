@@ -13,7 +13,7 @@ from ..compat.scenes import Scenes
 from ..compat.germany.fact_events import FactEventSettlementBlockedError
 from ..compat.germany.narrative_http import NarrativeHTTP
 from ..compat.germany.narrative_source_payload import materialize_sources
-from ..compat.germany.narrative_materials import normalize_material_ids, render_material_snapshot
+from ..compat.germany.narrative_materials import material_ids_from_narrative, normalize_material_ids, render_material_snapshot
 from ..core.store import now
 from ..compat.narrative_review import review_revision
 
@@ -195,7 +195,8 @@ def routes(settings, auth):
             if current['revision'] != body.get('expected_revision'):
                 return JSONResponse({'status': 'conflict', 'reason': 'narrative_revision_changed'}, status_code=409)
             try:
-                ids = normalize_material_ids(body.get('material_ids'))
+                ids = normalize_material_ids(body.get('material_ids') or {},
+                                             fallback=material_ids_from_narrative(current))
             except ValueError as exc:
                 return JSONResponse({'status': 'invalid', 'reason': str(exc)}, status_code=400)
             proposed = {**current, **{f'linked_{kind}_ids': ids[f'{kind}_ids'] for kind in ('event','scene','diary','darkroom','upload')}}

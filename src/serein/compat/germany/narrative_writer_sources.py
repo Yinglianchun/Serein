@@ -46,24 +46,27 @@ def conversation_source_messages(source_refs: list[dict[str, Any]]) -> dict[str,
 
 
 def writer_material_ids(
-    mode: str, current: dict, proposed: dict, *, body_material_ids: dict | None = None,
+    mode: str, current: dict, proposed: dict, *, body_material_ids: dict | None = None, removed_are_stale=None,
 ) -> dict[str, Any]:
     """Select all sources for rewrite, or sources added since this body was written."""
     delta = material_delta(current, proposed)
     if mode != "update":
         return {"status": "ok", "scope": "all_bound", "material_ids": proposed, "delta": delta}
 
-    if any(delta["removed"].get(key) for key in MATERIAL_ID_KEYS):
+    removed = delta["removed"]
+    if any(removed.values()) and not (removed_are_stale and removed_are_stale(removed)):
         return {
             "status": "invalid",
             "reason": "update_requires_rewrite_after_material_removal",
-            "message": "这次删减了旧材料，请使用重写，让正文按新的完整材料重新落定。",
+            "message": "移除了仍有效或状态无法确认的材料，请使用重写。",
             "delta": delta,
         }
     additions = material_delta(
         current if body_material_ids is None else body_material_ids, proposed,
     )["added"]
     if not any(additions.get(key) for key in MATERIAL_ID_KEYS):
+        if any(removed.values()):
+            return {"status": "ok", "scope": "cleanup_only", "material_ids": additions, "delta": delta}
         return {
             "status": "invalid",
             "reason": "no_new_materials",

@@ -9,10 +9,11 @@ from serein.compat.germany.narrative_materials import narrative_preview_fingerpr
 from serein.core import Store
 
 
-def seed(client, settings):
+def seed(client, settings, *, scene_date=None):
     event = client.post('/api/fact-events/batch', json={'items': [item()]}).json()['items'][0]['item_id']
     result = client.post('/v1/tools/call', json={'name': 'write_scene', 'arguments': {
         'title': '雨声', 'content': '窗边一起听雨', 'cues': ['雨声'],
+        **({'date': scene_date} if scene_date else {}),
         'evidence_refs': item()['source_refs'],
     }})
     assert result.status_code == 200, result.text
@@ -218,3 +219,67 @@ def test_update_still_requires_rewrite_for_new_material_removals(live):
     assert update.status_code == 409, update.text
     assert update.json()['reason'] == 'update_requires_rewrite_after_material_removal'
     assert client.get('/api/narrative-rolls?narrative_id=narrative_test').json()['revision'] == 1
+
+
+@pytest.mark.parametrize('status', ['deleted', 'archived'])
+def test_update_after_retiring_bound_event(live, status):
+    settings, client = live
+    old, scene = seed(client, settings, scene_date="2026-09-01")
+    later = item('去了新的地方', 'test:later-place')
+    later['source_refs'][0].update(message_id='21', created_at='2026-10-10T12:00:00+08:00')
+    later['source_refs'].append({**later['source_refs'][0], 'message_id':'22', 'evidence_kind':'supporting',
+                                 'created_at':'2026-10-12T12:00:00+08:00'})
+    created = client.post('/api/fact-events/batch', json={'items':[later]}).json()['items'][0]
+    assert 'item_id' in created, created
+    new = created['item_id']
+    if status == 'deleted':
+        client.post('/api/fact-events/delete', json={'item_id':old}).raise_for_status()
+        details = client.post('/api/fact-events/read-many', json={'item_ids':[old,new]}).json()
+        assert details['deleted_item_ids'] == [old]
+    else:
+        client.post('/api/fact-events/status', json={'item_id':old,'status':'archived'}).raise_for_status()
+    with narrative_transaction(settings.database, write=True) as rolls:
+        assert rolls.append_materials_without_body('narrative_test', {'event_ids':[new]})['status']=='updated'
+        assert rolls.read('narrative_test')['time_end']=='2026-10-12'
+    ids = {'event_ids':[new], 'scene_ids':[scene], 'diary_ids':[], 'darkroom_ids':[], 'upload_ids':[]}
+    preview = preview_with_materials(client, 'update', ids)
+    assert preview.status_code==200, preview.text
+    assert [event['event_id'] for event in preview.json()['materials']['events']]==[new]
+    assert preview.json()['current_body']=='记下雨声。'
+    assert preview.json()['material_delta']['removed']['event_ids']==[old]
+    saved = save_preview(client, preview.json(), '保留那天的雨声，也记下新地方。')
+    assert saved.status_code==200, saved.text
+    roll = client.get('/api/narrative-rolls?narrative_id=narrative_test').json()
+    assert roll['time_end']=='2026-10-12' and roll['linked_event_ids']==[new]
+    assert preview_with_materials(client, 'update').json()['reason']=='no_new_materials'
+
+
+def test_removal_only_can_save_old_body_with_one_source(live):
+    settings, client = live
+    event, scene = seed(client, settings, scene_date="2026-09-01")
+    client.post('/api/fact-events/delete', json={'item_id':event}).raise_for_status()
+    ids = {'scene_ids':[scene], 'event_ids':[], 'diary_ids':[], 'darkroom_ids':[], 'upload_ids':[]}
+    preview = preview_with_materials(client, 'update', ids)
+    assert preview.status_code==200, preview.text
+    assert preview.json()['material_scope']=='cleanup_only'
+    assert not any(preview.json()['material_counts'].values())
+    saved = save_preview(client, preview.json(), preview.json()['current_body'])
+    assert saved.status_code==200, saved.text
+    roll=client.get('/api/narrative-rolls?narrative_id=narrative_test').json()
+    assert roll['body']=='记下雨声。' and roll['linked_event_ids']==[] and roll['linked_scene_ids']==[scene]
+    assert roll['time_start']==roll['time_end']=='2026-09-01'
+
+
+def test_existing_roll_recalculates_stale_range_without_writing_a_revision(live):
+    settings, client = live
+    seed(client, settings, scene_date='2026-09-01')
+    with Store(settings.database) as store, store.transaction():
+        store.conn.execute("""UPDATE revisions SET metadata_json=json_set(metadata_json,
+            '$.legacy_registry.time_start','2020-01-01','$.legacy_registry.time_end','2020-01-01')
+            WHERE document_id='narrative_test' AND number=1""")
+    detail = client.get('/api/narrative-rolls?narrative_id=narrative_test').json()
+    shelf = client.get('/api/narrative-rolls').json()['items'][0]
+    for roll in (detail, shelf):
+        assert (roll['time_start'], roll['time_end'], roll['revision'])==('2026-09-01','2026-09-07',1)
+    with Store(settings.database, read_only=True) as store:
+        assert store.read('narrative_test')['metadata']['legacy_registry']['time_end']=='2020-01-01'

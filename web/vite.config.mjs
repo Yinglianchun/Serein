@@ -213,12 +213,15 @@ export function buildNarrativeSourceLedgers(items, metadata = {}) {
     for (const sourceId of item.linked_event_ids || []) {
       const id = String(sourceId);
       const source = eventById.get(id);
+      const status = source?.status || (source ? "active" : "missing");
+      const label = { archived: "已归档", superseded: "已替代", tombstoned: "已删除", deleted: "已删除",
+        missing: "未找到", unavailable: "读取失败" }[status];
       sourceLedger.push({
         source_type: "event",
         source_id: id,
-        title: String(source?.title || "未找到的 Event"),
+        title: label ? `${label} · ${source?.title || "Event"}` : String(source?.title || "未命名的 Event"),
         date: sourceDate(source?.local_date, source?.source_started_at, source?.created_at),
-        status: String(source?.status || (source ? "active" : "missing")),
+        status,
       });
     }
     for (const sourceId of item.linked_scene_ids || []) {
@@ -278,13 +281,19 @@ async function attachNarrativeSourceLedgers(items) {
     ...uniqueNarrativeSourceIds(items, "linked_darkroom_ids"),
   ]);
 
-  let events = [];
-  if (eventIds.length) {
+  const events = [];
+  for (let offset = 0; offset < eventIds.length; offset += 500) {
+    const ids = eventIds.slice(offset, offset + 500);
     const result = await callSereinDashboard("/api/fact-events/read-many", {
       method: "POST",
-      body: { item_ids: eventIds, include_sources: false, resolve_active_successors: false },
-    });
-    if (result.ok) events = Array.isArray(result.payload?.items) ? result.payload.items : [];
+      body: { item_ids: ids, include_sources: false, resolve_active_successors: false },
+    }).catch(() => null);
+    if (result?.ok && Array.isArray(result.payload?.items)) {
+      events.push(...result.payload.items);
+      for (const id of result.payload.deleted_item_ids || []) events.push({ item_id: id, status: "deleted" });
+    } else {
+      for (const id of ids) events.push({ item_id: id, status: "unavailable" });
+    }
   }
 
   let scenes = [];
@@ -1186,15 +1195,18 @@ function sereinMemoryBridge() {
                 : { statusCode: upstream.status, payload: upstream.payload };
             }
             const input = upstream.payload;
-            const preview = mode === "edit"
+            const cleanupOnly = input.material_scope === "cleanup_only";
+            const hostBody = cleanupOnly ? input.current_body : String(body.proposedBody || "").trim();
+            const preview = mode === "edit" || cleanupOnly
               ? {
                   status: "ok",
                   evidence_sufficient: true,
-                  body: String(body.proposedBody || "").trim(),
+                  body: hostBody,
                   issues: [],
-                  diff: narrativeBodyDiff(input.current_body, String(body.proposedBody || "").trim()),
+                  diff: narrativeBodyDiff(input.current_body, hostBody),
                   mode,
                   provider: "host_validation_only",
+                  material_scope: input.material_scope,
                   publication_status: "not_published",
                   writes_performed: [],
                 }

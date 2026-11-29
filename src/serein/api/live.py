@@ -10,6 +10,12 @@ from ..core.store import Store
 
 def event_surface_states(database,result):
     with Store(database,read_only=True) as store:
+        missing = result.get('missing_item_ids', [])
+        if missing:
+            placeholders = ','.join('?' for _ in missing)
+            result['deleted_item_ids'] = [row[0] for row in store.conn.execute(
+                f"SELECT id FROM documents WHERE kind='event' AND lifecycle='deleted' AND id IN ({placeholders})",
+                missing)]
         for item in result.get('items',[]):
             if item.get('item_type')=='event':
                 item['surface_state']=store.surface_state(item['item_id'])

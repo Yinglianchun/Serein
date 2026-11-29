@@ -91,6 +91,46 @@ class Narratives(NarrativeRollStore):
             for row in self.store.conn.execute("SELECT id FROM documents WHERE kind='narrative' AND lifecycle!='deleted'")
         ]}
 
+    def _light(self, item):
+        return {**super()._light(item), **self._evidence_range(item)}
+
+    def _evidence_range(self, entry):
+        # Read dates from the bound records, without loading their bodies or the upload blobs.
+        dates = self.store.conn.execute("""
+            WITH event_ids(id) AS (
+              SELECT value FROM json_each(?)
+              UNION SELECT event_id FROM event_arc_links WHERE arc_key=?
+              EXCEPT SELECT value FROM json_each(?)
+            ), material_dates(day,last_day) AS (
+              SELECT COALESCE(NULLIF(json_extract(r.metadata_json,'$.local_date'),''),
+                              substr(json_extract(r.metadata_json,'$.source_started_at'),1,10)),
+                     json_extract(r.metadata_json,'$.local_end_date')
+                FROM event_ids ids JOIN documents d ON d.id=ids.id
+                JOIN revisions r ON r.document_id=d.id AND r.number=d.revision
+               WHERE d.kind='event' AND d.lifecycle='active'
+              UNION ALL
+              SELECT COALESCE(NULLIF(json_extract(r.metadata_json,'$.date'),''),
+                              NULLIF(json_extract(r.metadata_json,'$.event_date'),''),
+                              json_extract(r.metadata_json,'$.created')), NULL
+                FROM json_each(?) ids JOIN documents d ON d.id=ids.value
+                JOIN revisions r ON r.document_id=d.id AND r.number=d.revision
+               WHERE d.kind='scene' AND d.lifecycle='active'
+              UNION ALL
+              SELECT day, NULL FROM diary_entries WHERE visibility='active' AND deleted_at=''
+                 AND (unlock_at='' OR julianday(unlock_at)<=julianday('now'))
+                 AND ((kind='diary' AND id IN (SELECT value FROM json_each(?)))
+                   OR (kind='darkroom' AND id IN (SELECT value FROM json_each(?))))
+              UNION ALL
+              SELECT json_extract(metadata_json,'$.created_at'), NULL FROM narrative_uploads
+               WHERE id IN (SELECT value FROM json_each(?))
+            )
+            SELECT min(date(substr(day,1,10))), max(coalesce(date(substr(last_day,1,10)), date(substr(day,1,10))))
+              FROM material_dates
+        """, (encode(entry.get('linked_event_ids') or []), entry.get('arc_key'),
+              encode(entry.get('excluded_event_ids') or []),
+              *(encode(entry.get(f'linked_{kind}_ids') or []) for kind in ('scene','diary','darkroom','upload')))).fetchone()
+        return {'time_start': dates[0] or '', 'time_end': dates[1] or ''}
+
     def _load(self):
         items = []
         for entry in self._registry()['rolls']:
@@ -138,6 +178,7 @@ class Narratives(NarrativeRollStore):
         # Caller holds BEGIN IMMEDIATE from the first CAS/source read to commit.
         key = entry['narrative_id']
         current = self.store.read(key)
+        entry.update(self._evidence_range(entry))
         metadata = {'legacy_registry': entry, 'body_format': 'legacy_full_document'}
         if current:
             self.store.revise(key, expected_revision=entry['revision'] - 1,

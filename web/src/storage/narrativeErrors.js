@@ -10,6 +10,7 @@ const reasons = {
   narrative_not_found: '这本叙事卷已删除或不存在，请刷新书架。',
   requires_collecting_line: '这本书已写有正文，请在编辑区预览后保存。',
   bound_material_unavailable: '部分材料无法读取，请处理下列材料后重试。',
+  at_least_one_narrative_material_required: '至少需要保留一条材料。',
   at_least_two_narrative_materials_required: '至少需要保留两条材料。',
   at_least_two_source_scenes_required: '至少需要保留两条材料。',
   at_least_two_sources_required: '至少需要保留两条材料。',
@@ -17,7 +18,7 @@ const reasons = {
   invalid_body_save_request: '缺少有效正文或预览信息，请重新预览后保存。',
   invalid_expected_revision: '缺少有效版本信息，请重新打开这本书。',
   no_new_materials: '没有新增材料可用于更新。',
-  update_requires_rewrite_after_material_removal: '删减材料后需要使用重写。',
+  update_requires_rewrite_after_material_removal: '移除了仍有效或状态无法确认的材料，请使用重写。',
   preview_job_missing: '预览任务已过期或服务已重启，请重新书写。',
   preview_busy: '已有三个书写任务正在运行，请稍后重试。',
 };

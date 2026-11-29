@@ -71,7 +71,10 @@ def normalize_material_ids(
         if len(items) > (8 if key == "upload_ids" else 500):
             raise ValueError(f"too_many_{key}")
         normalized[key] = items
-    if sum(len(items) for items in normalized.values()) < 2:
+    count = sum(map(len, normalized.values()))
+    if fallback is not None and not count:
+        raise ValueError("at_least_one_narrative_material_required")
+    if fallback is None and count < 2:
         raise ValueError("at_least_two_narrative_materials_required")
     return normalized
 

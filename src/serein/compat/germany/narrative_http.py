@@ -29,7 +29,9 @@ class NarrativeHTTP:
         result = self.rolls.read(narrative_id)
         if result.get("status") != "ok" or not str(result.get("arc_key") or ""):
             return result
-        automatic_links = self.events.arc_event_links(result["arc_key"])
+        excluded = set(result.get("excluded_event_ids") or [])
+        automatic_links = [link for link in self.events.arc_event_links(result["arc_key"])
+                           if link["event_id"] not in excluded]
         direct_ids = list(result.get("linked_event_ids") or [])
         result["direct_linked_event_ids"] = list(direct_ids)
         automatic_ids = [
@@ -101,6 +103,15 @@ class NarrativeHTTP:
         )
         return JSONResponse(result, status_code=status_code)
 
+    def _removed_are_stale(self, removed):
+        # Only waive rewrite for exact IDs the source adapter confirms are gone or inactive.
+        result = self.materialize({"linked_" + key: ids for key, ids in removed.items()})
+        unavailable = {(error["source_type"], str(error["source_id"]))
+                       for error in result.get("errors", [])
+                       if error.get("reason") in {"not_found", "not_active"}}
+        return all((key.removesuffix("_ids"), str(source_id)) in unavailable
+                   for key, ids in removed.items() for source_id in ids)
+
     async def api_narrative_roll_preview_input(self, request):
         """Freeze and materialize the exact source-bound input for a host-side Writer preview."""
         from starlette.responses import JSONResponse
@@ -159,7 +170,7 @@ class NarrativeHTTP:
             "linked_upload_ids": proposed_material_ids["upload_ids"],
         }
         selection = writer_material_ids(
-            mode, current_material_ids, proposed_material_ids,
+            mode, current_material_ids, proposed_material_ids, removed_are_stale=self._removed_are_stale,
             body_material_ids=self.rolls.body_material_ids(narrative) if mode == "update" else None,
         )
         if selection.get("status") != "ok":
