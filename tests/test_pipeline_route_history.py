@@ -81,6 +81,46 @@ def test_router_replays_two_frames_when_previous_reply_clock_is_later(settings):
     assert asyncio.run(p.route_batch(settings.database, producer, data, no_model)) == routed
 
 
+@pytest.mark.parametrize('backfilled', [False, True], ids=['later-timestamp', 'later-id'])
+def test_foreign_track_frame_crossing_batch_start_does_not_block_routing(settings, backfilled):
+    from serein.compat.raw_archive import raw_archive
+    archive = raw_archive(settings)
+
+    def add_pair(session, minute):
+        archive.ingest([{'source_event_id': f'{session}-{minute}-{role}', 'session_id': session,
+                         'role': role, 'text': f'Synthetic {session} {minute} {role}',
+                         'created_at': f'2025-01-01T00:{minute:02}:{i:02}Z'}
+                        for i, role in enumerate(('user', 'assistant'))], source='test')
+
+    add_pair('first', 0)
+    if backfilled:
+        add_pair('current', 4)
+        add_pair('first', 2)
+    else:
+        add_pair('first', 6)
+        add_pair('current', 4)
+
+    requests = []
+    async def runner(role, request):
+        if role == 'track_router':
+            requests.append(request)
+        return output_for(role, request)
+
+    first = asyncio.run(p.advance(settings.database, include_recent=True, runner=runner))
+    assert first['processed_originals'] == 4 and len(requests) == 1
+    current = asyncio.run(p.advance(settings.database, include_recent=True, runner=runner))
+    assert current['status'] == 'processed', current
+    assert current['processed_originals'] == 2 and len(requests) == 2
+    assert requests[1]['active_tracks'] == []
+    assert [m['id'] for m in requests[1]['messages']] == ([3, 4] if backfilled else [5, 6])
+
+    add_pair('current', 8)
+    with Store(settings.database, read_only=True) as store:
+        cards, _ = p.track_state.load_tracks(store, 'test', 'current', 7, p.task_message)
+    assert {card['origin_session_id'] for card in cards} == {
+        p.track_state.scope_for('test', session) for session in ('first', 'current')}
+
+
 def test_earlier_id_in_another_window_still_obeys_the_source_clock(settings):
     ingest(settings)
     ingest(settings, 2)
