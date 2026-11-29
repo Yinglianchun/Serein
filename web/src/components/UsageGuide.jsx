@@ -218,6 +218,7 @@ export function UsageGuide({ onOpenSettingsTab, initialPage }) {
       <p>同一模型下再按，会复用当前有效的正文向量、已有分段及分段向量，只补缺失项，不重写记忆、不全库重切。但仍会重新探测维度、计算路由例句向量、扫描记忆并更新实体索引，有模型调用和服务器开销，不是无成本的刷新。</p>
       <p>更换 Embedding 会使用新模型的独立索引，重新生成正文及分段向量。已保存的共享布局可以复用；历史分段尚未迁入共享布局时不保证复用。修改起切字数不改变旧布局，包括原来无需分段的空布局；重复准备也不会让这些旧短文自动重切。</p>
       <p>首次给旧记忆开启 Passage，或确认有缺失向量时，可显式准备补齐；当前后台尚不能独立捡起空队列之外的历史缺口。准备期间会暂时撤下检索就绪标记，失败需重试完成。平时检索正常，不必反复点击。</p>
+      <p><strong>迁移后显示索引已暂停，Embedding 尚未准备好怎么办？</strong> 在<SettingsLink tab="configuration" onOpen={onOpenSettingsTab}>配置页</SettingsLink>先点“修正后恢复索引”，再点“建立 / 补齐检索索引”。后台会保留队列，等模型准备好再继续处理，无需重新导入记忆。如果再次暂停，点“刷新索引状态”查看这次失败的原因。</p>
     </section>
     <section className="settings-group usage-guide__page" {...page(8)}>
       <div className="settings-group__heading"><h3>自动 Event 会调用哪些模型</h3><p>开关允许后台处理后续新聊天，不等于打开时立刻调用，也不是每轮固定三次。</p></div>
