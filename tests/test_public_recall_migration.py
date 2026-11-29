@@ -81,6 +81,44 @@ def test_domain_projection_and_settings_policy_agree_without_rewriting(deploymen
         assert store.read('old')['metadata']=={'domain':['tech']}
 
 
+def test_worker_waits_after_recovery_until_manual_preparation_finishes(deployment, monkeypatch):
+    settings, client = deployment
+    configure(client).raise_for_status()
+    client.patch('/v1/settings', json={'assignments': {'embedding': 'model-a'}}).raise_for_status()
+    with Store(settings.database) as store:
+        store.create('queued', 'scene', 'Synthetic scene', 'An imported memory')
+        store.conn.execute("INSERT INTO index_outbox(document_id) VALUES ('queued')")
+
+    calls = []
+    def embed(request):
+        body = json.loads(request.content)
+        calls.append(body['input'])
+        if len(calls) == 1:
+            return httpx.Response(401)
+        texts = body['input'] if isinstance(body['input'], list) else [body['input']]
+        return httpx.Response(200, json={'model': body['model'], 'data': [
+            {'index': i, 'embedding': [1., 0., 0., 0.]} for i in range(len(texts))]})
+
+    original = httpx.Client
+    monkeypatch.setattr(httpx, 'Client', lambda **kw: original(transport=httpx.MockTransport(embed), **kw))
+    assert client.post('/v1/settings/prepare-memory').status_code == 400
+    state = client.get('/v1/settings/index-status').json()
+    assert state['status'] == 'paused' and state['pending'] > 0
+    client.post('/v1/settings/resume-index', json={
+        'confirm': 'RESUME_INDEX_EMBEDDING', 'recovery_token': state['recovery_token'],
+    }).raise_for_status()
+    resumed = client.get('/v1/settings/index-status').json()
+    assert resumed['status'] == 'ready' and resumed['attempts'] == 0
+    for _ in range(2):
+        assert update_pending(settings, background_poll=True)['status'] == 'waiting_for_preparation'
+        assert client.get('/v1/settings/index-status').json() == resumed
+    assert len(calls) == 1
+
+    client.post('/v1/settings/prepare-memory').raise_for_status()
+    assert update_pending(settings, background_poll=True)['remaining'] == 0
+    assert client.get('/v1/settings/index-status').json()['pending'] == 0
+
+
 def test_settings_prepare_wires_full_routes_entities_and_arc_then_refreshes_evidence(deployment,monkeypatch):
     settings,client=deployment
     configure(client)

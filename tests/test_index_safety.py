@@ -234,6 +234,23 @@ def test_timeout_and_network_errors_are_transient(indexed, error_type):
     assert 'secret' not in str(caught.value)
 
 
+def test_background_poll_preserves_manual_retry_budget(indexed, monkeypatch):
+    settings, client = indexed
+    clock = [1000.]
+    monkeypatch.setattr('serein.recall.index_safety.time.time', lambda: clock[0])
+    client.error = EmbeddingTransientError('temporary', retry_after=30)
+    with pytest.raises(IndexBlocked):
+        fill_vectors(settings, client=client)
+    state = index_status(settings.database)
+    for elapsed in (1, 30):
+        clock[0] = 1000 + elapsed
+        with pytest.raises(IndexBlocked):
+            update_pending(settings, client=client, background_poll=True)
+        assert index_status(settings.database) == state
+    client.error = None
+    assert fill_vectors(settings, client=client)['embedded'] == 18
+
+
 def test_changing_entry_point_during_backoff_requires_recovery(indexed):
     settings, client = indexed
     client.error = EmbeddingTransientError('temporary')

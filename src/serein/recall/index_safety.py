@@ -92,7 +92,7 @@ def _target(settings):
 
 def guarded_index(function):
     @wraps(function)
-    def run(settings, *args, **kwargs):
+    def run(settings, *args, background_poll=False, **kwargs):
         database = settings.database.resolve()
         if _active.get() == database:
             return function(settings, *args, **kwargs)
@@ -105,8 +105,11 @@ def guarded_index(function):
                         _write(store, state)
                     if state['status'] == 'paused':
                         raise IndexBlocked('Indexing paused; inspect status and explicitly recover')
+                    operation = function.__module__ + '.' + function.__name__
+                    if background_poll and state['status'] == 'backoff' and state.get('operation') != operation:
+                        raise IndexBlocked('Waiting for the original index operation to retry')
                     target = _target(settings)
-                    if state['status'] == 'backoff' and (state.get('operation') != function.__module__ + '.' + function.__name__ or state.get('target') != target):
+                    if state['status'] == 'backoff' and (state.get('operation') != operation or state.get('target') != target):
                         state.update(status='paused', reason='index_configuration_changed', retry_at=None)
                         _write(store, state)
                         raise IndexBlocked('A failed index operation requires recovery before another entry point')
@@ -118,7 +121,7 @@ def guarded_index(function):
                         raise IndexBlocked('Index attempt limit reached')
                     state.pop('provider_http_status', None)
                     state.update(status='running', attempts=state['attempts'] + 1,
-                                 operation=function.__module__ + '.' + function.__name__, target=target,
+                                 operation=operation, target=target,
                                  recovery_token=uuid4().hex, retry_at=None)
                     _write(store, state)
                 token = _active.set(database)

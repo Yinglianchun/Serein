@@ -12,6 +12,10 @@ _prepare_lock = threading.Lock()
 _resources = Path(__file__).parent / 'resources'
 
 
+class EmbeddingPreparationRequired(ValueError):
+    """The selected model needs explicit preparation before indexing."""
+
+
 def recall_resource_version():
     """Changing published examples or gates requires explicit re-preparation."""
     return hashlib.sha256(b''.join((_resources/name).read_bytes() for name in
@@ -41,7 +45,7 @@ def effective_settings(settings, *, preparing=False):
         if not preparing:
             ready=json.loads((root/'ready.json').read_text('utf-8')) if (root/'ready.json').is_file() else {}
             if ready.get('recall_resources') != recall_resource_version() or not (root/'scope.sqlite').is_file() or not (root/'policy.json').is_file():
-                raise ValueError('Prepare the selected embedding model in Settings before recall or indexing')
+                raise EmbeddingPreparationRequired('Prepare the selected embedding model in Settings before recall or indexing')
         changes.update(index=root/'index.sqlite',
             embedding={'endpoint':embedding['base_url']+'/embeddings','api_key':embedding.get('api_key',''),
                        **({'tokenizer':embedding['tokenizer']} if embedding.get('tokenizer') else {})},

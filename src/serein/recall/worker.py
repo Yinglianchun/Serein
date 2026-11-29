@@ -14,18 +14,21 @@ from .policy import RecallPolicy
 
 @guarded_index
 def update_pending(settings, *, client=None):
-    from ..configured_models import recall_settings
+    from ..configured_models import EmbeddingPreparationRequired, effective_settings, recall_settings
     policy=RecallPolicy.from_config(recall_settings(settings))
     with Store(settings.database,read_only=True) as store:
         rows=store.conn.execute('SELECT * FROM index_outbox ORDER BY sequence LIMIT ?',
                                (500 if policy.index_catch_up else 100,)).fetchall()
     if not rows:
         return {'status':'current','updated':0}
+    try:
+        effective = effective_settings(settings)
+    except EmbeddingPreparationRequired:
+        return {'status': 'waiting_for_preparation', 'updated': 0}
     ids={row['document_id'] for row in rows}
     from .passage_layouts import prepare_layouts
     prepare_layouts(settings, ids)
-    from ..configured_models import effective_settings
-    settings = effective_settings(settings)
+    settings = effective
     refresh_index(settings.database,settings.index,ids)
     prepare_passages(settings, document_ids=ids)
     if settings.embedding or client is not None:
@@ -59,7 +62,7 @@ class IndexWorker:
         while not self.stop.is_set():
             delay=5
             try:
-                result=update_pending(self.settings)
+                result=update_pending(self.settings, background_poll=True)
                 if result.get('catch_up') and result.get('remaining',0):delay=.1
             except IndexBlocked:
                 pass  # Durable pause/backoff/busy state is exposed in Settings.
