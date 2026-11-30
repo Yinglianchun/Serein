@@ -177,6 +177,8 @@ def test_partial_batch_resume_never_rewrites_the_successful_event(settings):
     with Store(settings.database) as store:
         item=pending.entries(store.conn)[0]
         assert item['source_ids']==[1,2]
+        assert 'Writer 判断涉及 2 条原话的事件证据不足' in item['reason']
+        assert '同批已保存 1 条事件' in item['reason']
         existing=dict(store.conn.execute('SELECT item_id,body FROM fact_events').fetchone())
     pending.resume(settings.database,item['id']);calls=[]
     async def good(role,request):calls.append(role);return output_for(role,request)

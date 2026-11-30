@@ -1757,7 +1757,16 @@ def settle(database,batch,data,routed,plans):
         saved_ids=[conn.execute('SELECT item_id FROM fact_events WHERE origin_id=?',(item['origin_id'],)).fetchone()[0] for item in items]
         pending_materials.finish_adoptions(conn,plans,processed,saved_ids)
         if remaining:
-            pending_materials.retain(conn,batch,data,remaining,'材料暂缓或 Writer 证据不足；保留切分方案等待补写')
+            reasons = [f'本轮尚有 {len(remaining)} 条原话未结算']
+            if remaining & deferred:
+                reasons.append(f'{len(remaining & deferred)} 条原话在切分阶段暂缓')
+            insufficient = {mid for _, _, results in plans for event, written in results
+                            if not written['evidence_sufficient'] for mid in event['source_message_ids']}
+            if remaining & insufficient:
+                reasons.append(f'Writer 判断涉及 {len(remaining & insufficient)} 条原话的事件证据不足')
+            if saved_ids:
+                reasons.append(f'同批已保存 {len(saved_ids)} 条事件')
+            pending_materials.retain(conn,batch,data,remaining,'；'.join(reasons))
         else:
             conn.execute("UPDATE pipeline_pending_materials SET status='resolved',resolved_event_ids_json=?,updated_at=? WHERE batch_id=? AND status IN ('open','running')",(encode(saved_ids),now(),batch['id']))
         for request_json,job_id in compacted_jobs:

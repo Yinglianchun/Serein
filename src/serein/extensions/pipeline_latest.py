@@ -256,8 +256,12 @@ def event_curator_model_input(component: dict[str, Any], snowflake_message_ids: 
     base_events: list[dict[str, Any]] = []
     for candidate in component.get('base_event_candidates') or []:
         source_ids = [int(value) for value in candidate.get('source_message_ids') or []]
-        if not source_ids or set(source_ids).difference(context_by_id):
-            raise ValueError('Track Curator base Event is missing bound originals')
+        identity = candidate.get('event_id') or candidate.get('item_id') or candidate.get('id') or ''
+        if not source_ids:
+            raise ValueError(f"旧事件 {candidate.get('title','')} ({identity}) 没有绑定原话编号")
+        missing = sorted(set(source_ids).difference(context_by_id))
+        if missing:
+            raise ValueError(f"Track Curator base Event is missing bound originals: {candidate.get('title','')} ({identity}); 当前阅读范围缺少消息 {missing}")
         base = {'event_id': str(candidate.get('event_id') or candidate.get('item_id') or candidate.get('id') or ''),
                 'primary_track_id': str(candidate.get('primary_track_id') or candidate.get('track_id') or ''),
                 'blocking_flags': [flag for flag in EVENT_CURATOR_BLOCKING_BASE_FLAGS if bool(candidate.get(flag))],
