@@ -1,4 +1,8 @@
 from dataclasses import replace
+import os
+from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 from fastapi.testclient import TestClient
@@ -7,6 +11,47 @@ from serein.api.http import create_app
 from serein.config import Settings
 from serein.core import Store
 from serein.recall.index import build_index
+
+
+def test_startup_modules_allow_temp_configuration_before_sqlite_loads():
+    source = Path(__file__).resolve().parents[1] / 'src'
+    subprocess.run(
+        [sys.executable, '-c',
+         "import sys; from serein import launch, cli; assert 'sqlite3' not in sys.modules"],
+        env={**os.environ, 'PYTHONPATH': str(source)}, check=True,
+    )
+
+
+def test_linux_service_uses_data_volume_when_standard_temp_dirs_are_unwritable(tmp_path, monkeypatch):
+    from serein.bootstrap import prepare_sqlite_temp
+
+    database = tmp_path / 'instance' / 'memory.db'
+    directory = database.parent / 'sqlite-tmp'
+    monkeypatch.delenv('TMPDIR', raising=False)
+    monkeypatch.setenv('SQLITE_TMPDIR', str(tmp_path / 'missing'))
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    access = os.access
+    monkeypatch.setattr(os, 'access', lambda path, mode: path not in ('/var/tmp', '/usr/tmp', '/tmp') and access(path, mode))
+    prepare_sqlite_temp(database)
+    assert os.environ['SQLITE_TMPDIR'] == str(directory)
+    assert directory.is_dir()
+    if os.name == 'posix':
+        assert directory.stat().st_mode & 0o077 == 0
+    prepare_sqlite_temp(database)
+    assert os.environ['SQLITE_TMPDIR'] == str(directory)
+
+
+@pytest.mark.parametrize('variable', ['SQLITE_TMPDIR', 'TMPDIR'])
+def test_linux_service_preserves_configured_temp_directory(tmp_path, monkeypatch, variable):
+    from serein.bootstrap import prepare_sqlite_temp
+
+    monkeypatch.delenv('SQLITE_TMPDIR', raising=False)
+    monkeypatch.delenv('TMPDIR', raising=False)
+    monkeypatch.setenv(variable, str(tmp_path))
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    prepare_sqlite_temp(tmp_path / 'memory.db')
+    assert os.environ.get('SQLITE_TMPDIR') == (str(tmp_path) if variable == 'SQLITE_TMPDIR' else None)
+    assert not (tmp_path / 'sqlite-tmp').exists()
 
 
 @pytest.fixture

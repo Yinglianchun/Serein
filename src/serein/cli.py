@@ -3,20 +3,7 @@ import json
 from pathlib import Path
 from dataclasses import replace
 
-from serein.core import Store
-from serein.ingest.legacy_scene import import_snapshot
-from serein.ingest.scene_snapshot import export_snapshot, write_snapshot
-from serein.ingest.narrative_snapshot import export_narratives
-from serein.ingest.legacy_narrative import import_narratives
-from serein.ingest.event_snapshot import export_events
-from serein.ingest.legacy_event import import_events
-from serein.ingest.diary_snapshot import export_diaries
-from serein.ingest.legacy_diary import import_diaries
-from serein.ingest.archive_snapshot import export_archives
-from serein.ingest.legacy_archive import import_archives
-from serein.recall.index import build_index
 from serein.config import Settings, load_settings
-from serein.application import Application
 
 
 def main():
@@ -170,9 +157,11 @@ def main():
                 result['items'].extend(page['items'])
             print(json.dumps(result))
             return
-        app = Application(settings)
         if args.command == "http":
             import os
+            if args.live and settings.writable:
+                from .bootstrap import prepare_sqlite_temp
+                prepare_sqlite_temp(settings.database)
             import uvicorn
             from serein.api.http import create_app
             token_file = os.environ.get('SEREIN_HTTP_TOKEN_FILE') if args.token_env == 'SEREIN_HTTP_TOKEN' else None
@@ -180,6 +169,8 @@ def main():
                                    token_file=Path(token_file) if token_file else None),
                         host=args.host, port=args.port, access_log=False)
             return
+        from serein.application import Application
+        app = Application(settings)
         if args.command in ("mcp", "mcp-live"):
             from serein.api.mcp import create_server
             create_server(app,private=args.command=='mcp-live').run(transport="stdio")
@@ -200,6 +191,19 @@ def main():
             options={'batch_size':args.batch_size,'concurrency':args.concurrency} if args.command=='fill-passages' else {}
             print(json.dumps(functions[args.command](settings,**options),ensure_ascii=False))
             return
+    from serein.core import Store
+    from serein.ingest.legacy_scene import import_snapshot
+    from serein.ingest.scene_snapshot import export_snapshot, write_snapshot
+    from serein.ingest.narrative_snapshot import export_narratives
+    from serein.ingest.legacy_narrative import import_narratives
+    from serein.ingest.event_snapshot import export_events
+    from serein.ingest.legacy_event import import_events
+    from serein.ingest.diary_snapshot import export_diaries
+    from serein.ingest.legacy_diary import import_diaries
+    from serein.ingest.archive_snapshot import export_archives
+    from serein.ingest.legacy_archive import import_archives
+    from serein.recall.index import build_index
+
     if args.command == "build-index":
         print(json.dumps(build_index(args.database, args.index, event_cache=args.event_cache), ensure_ascii=False))
         return

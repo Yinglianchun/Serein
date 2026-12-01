@@ -3,7 +3,7 @@ import os
 import sys
 from pathlib import Path
 from .config import load_settings
-from .bootstrap import initialize
+from .bootstrap import initialize, prepare_sqlite_temp
 
 def main():
     secret=os.environ.get('SEREIN_HTTP_TOKEN_FILE')
@@ -11,7 +11,8 @@ def main():
     if not os.environ.get('SEREIN_HTTP_TOKEN'):raise ValueError('API token is required')
     if '--config' in sys.argv:
         settings=load_settings(sys.argv[sys.argv.index('--config')+1])
-        settings.database.parent.mkdir(parents=True,exist_ok=True)
+        if settings.writable:
+            prepare_sqlite_temp(settings.database)
         initialize(settings)
     from .cli import main as cli
     cli()
