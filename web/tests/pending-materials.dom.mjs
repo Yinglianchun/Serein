@@ -33,7 +33,7 @@ globalThis.fetch=async(url,options={})=>{
   return {ok:true,json:async()=>structuredClone(result)};
 };
 const button=text=>[...document.querySelectorAll('button')].find(node=>node.textContent===text);
-async function render(status,attempts=[]){if(root)await act(async()=>root.unmount());requests.length=0;skipped=false;await act(async()=>{root=mount({status,attempts,pending_materials:[item]});});}
+async function render(status,attempts=[],pending=item){if(root)await act(async()=>root.unmount());requests.length=0;skipped=false;await act(async()=>{root=mount({status,attempts,pending_materials:[pending]});});}
 async function click(text){await act(async()=>{button(text).click();});}
 after(async()=>{if(root)await act(async()=>root.unmount());dom.window.close();stop();for(const c of channels){c.port1.close();c.port2.close();}globalThis.MessageChannel=NativeChannel;await rm(directory,{recursive:true,force:true});});
 test('pending summaries do not fetch originals until explicitly opened',async()=>{
@@ -91,6 +91,42 @@ test('skipping is limited to the selected batch and requires a preview plus conf
 
 test('a running task still permits material inspection while preventing competing recovery actions',async()=>{
   await render('running');
+  assert.match(document.querySelector('.pending-material [role=status]').textContent,/后台正在整理/);
   for(const label of ['从失败步骤继续','重新切分，保留归线','按更小材料重新整理','跳过本批，保留原话'])assert.equal(button(label).disabled,true);
   await click('查看原话与最后输出');assert.equal(requests.length,1);
+});
+
+test('queued and individually running materials explain the lock beside their recovery controls',async()=>{
+  for(const [status,itemStatus,reason] of [['queued','open','后台整理已排队'],['idle','running','本批已在处理中']]){
+    await render(status,[],{...item,status:itemStatus});
+    assert(document.querySelector('.pending-material [role=status]').textContent.includes(reason));
+    assert(button('从失败步骤继续').disabled);
+    await click('从失败步骤继续');
+    assert.equal(requests.length,0);
+    assert(!button('查看原话与最后输出').disabled);
+  }
+});
+
+test('a deferred batch can continue and gives immediate feedback while the request is pending',async()=>{
+  await render('idle',[],{...item,last_attempt:{role:'event_curator',output_chars:950}});
+  const cardStatus=()=>document.querySelector('.pending-material [role=status]').textContent;
+  assert.match(cardStatus(),/可以继续/);
+  assert(!button('从失败步骤继续'));
+  let finish;
+  const originalFetch=globalThis.fetch;
+  globalThis.fetch=async(...args)=>{
+    if(args[0].endsWith('/resume-pending'))await new Promise(resolve=>{finish=resolve;});
+    return originalFetch(...args);
+  };
+  try{
+    await click('继续整理这批材料');
+    assert.match(cardStatus(),/正在处理刚才的操作/);
+    assert(button('继续整理这批材料').disabled);
+    assert(!button('查看原话与最后输出').disabled);
+  }finally{
+    await act(async()=>finish?.());
+    globalThis.fetch=originalFetch;
+  }
+  assert.deepEqual(requests[0].body,{pending_id:17,replan:false});
+  assert.match(document.body.textContent,/event-synthetic/);
 });
