@@ -142,7 +142,8 @@ def apply_gate(plan, component):
         disposition = ('defer' if waiting_reply else 'write' if rounds >= 2 else
                        'skip' if admission['closed_by'] else 'defer')
         receipts.append({'event_ref': event['event_ref'], 'rounds': rounds,
-                         'minimum': 2, 'disposition': disposition})
+                         'minimum': 2, 'disposition': disposition,
+                         'source_ids':sorted(owned & stable),'waiting_reply':waiting_reply})
         if disposition == 'write':
             accepted.append(event)
         else:

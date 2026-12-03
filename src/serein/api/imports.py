@@ -4,7 +4,7 @@ from typing import Literal
 import json
 from ..imports import stage, list_imports, initialize_imports, release_imported_originals
 from ..core.store import Store
-from ..work_tasks import enqueue, status, pause
+from ..work_tasks import enqueue, read_status, status, pause
 
 
 def routes(settings,auth):
@@ -25,17 +25,15 @@ def routes(settings,auth):
     @router.get('/v1/imports')
     def listing():
         entries=list_imports(settings.database)
-        for entry in entries:
-            entry['task']=status(settings.database,'import:'+entry['id'])
-            with Store(settings.database,read_only=True) as store:
-                choice=store.conn.execute('SELECT value_json FROM background_state WHERE name=?',('import-choice:'+entry['id'],)).fetchone()
-            entry['summary_choice']=json.loads(choice[0])['choice'] if choice else None
         with Store(settings.database,read_only=True) as store:
+            for entry in entries:
+                entry['task']=read_status(store,'import:'+entry['id'])
+                choice=store.conn.execute('SELECT value_json FROM background_state WHERE name=?',('import-choice:'+entry['id'],)).fetchone()
+                entry['summary_choice']=json.loads(choice[0])['choice'] if choice else None
+                entry['event_boundary_active']=store.conn.execute(
+                    'SELECT 1 FROM pipeline_import_boundaries WHERE upload_id=? AND released=0',(entry['id'],)).fetchone() is not None
             tags={row['status']:row['n'] for row in store.conn.execute('SELECT status,COUNT(*) n FROM import_tag_jobs GROUP BY status')}
             failures=[dict(row) for row in store.conn.execute("SELECT document_id,error FROM import_tag_jobs WHERE status='failed' LIMIT 20")]
-            boundaries={row['upload_id'] for row in store.conn.execute('SELECT upload_id FROM pipeline_import_boundaries WHERE released=0')}
-        for entry in entries:
-            entry['event_boundary_active']=entry['id'] in boundaries
         return {'items':entries,'tagging':tags,'tagging_errors':failures}
 
     @router.post('/v1/imports/{identifier}/continue')

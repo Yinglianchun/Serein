@@ -22,6 +22,33 @@ def messages(count=2):
     return {'id':'original-session','messages':[{'id':f'm{i}','role':'user' if i%2==0 else 'assistant',
         'content':f'  original {i}\n','timestamp':1700000000+i} for i in range(count)]}
 
+
+def router_texts(task):
+    block=task['request']['prompt'].split('<raw_messages_json>\n',1)[1]
+    rows,_=json.JSONDecoder().raw_decode(block)
+    return [row['text'] for row in rows]
+
+
+@pytest.mark.parametrize('wrapper',['messages','events'])
+def test_table_export_preserves_row_session_and_reused_message_ids(settings,wrapper):
+    rows=[{'id':i,'session_id':session,'role':role,'content':f'{session} {role}'}
+          for i,role in [(0,'user'),(1,'assistant')] for session in [0,'file']]
+    data={wrapper:rows}
+    task=stage(settings.database,json.dumps(data),'export.json','conversation',False)
+    result=advance_import(settings,task['id'])
+    assert (result['sessions'],result['inserted'],result['failed'])==(2,4,0)
+    second=stage(settings.database,json.dumps({wrapper:list(reversed(rows))}),'again.json','conversation',False)
+    assert advance_import(settings,second['id'])['duplicate']==4
+    with Store(settings.database,read_only=True) as store:
+        saved=store.conn.execute('SELECT session_id,role,text,metadata_json FROM raw_events ORDER BY id').fetchall()
+    assert [(r['session_id'],r['role'],r['text']) for r in saved]==[(str(r['session_id']),r['role'],r['content']) for r in rows]
+    assert [json.loads(r['metadata_json'])['original_message_id'] for r in saved]==['0','0','1','1']
+
+
+def test_jsonl_error_locates_the_file_line_including_blank_lines():
+    with pytest.raises(ValueError,match='JSONL 第 4 行、第 2 列'):
+        parse_file('\ufeff\n{"role":"user","content":"one"}\n\n{bad','export.jsonl',NAMES)
+
 def test_chatgpt_current_branch_and_claude_sessions():
     nodes={key:{'parent':parent,'message':{'id':key,'author':{'role':role},'content':{'parts':[body]},'create_time':1700000000}}
            for key,parent,role,body in [('u',None,'user','Question'),('old','u','assistant','Unselected'),('new','u','assistant','Selected')]}
@@ -123,7 +150,7 @@ def test_sillytavern_preview_batch_resume_and_explicit_summary(settings):
     release_imported_originals(settings.database,preview['id'])
     task=asyncio.run(advance(settings.database,include_recent=True))
     assert task['role']=='track_router'
-    assert [row['content'] for row in task['request']['messages']]==[row['mes'] for row in rows]
+    assert router_texts(task)==[row['mes'] for row in rows]
 
 
 def test_sillytavern_legacy_header_missing_dates_and_timestamp_collisions():
@@ -449,7 +476,7 @@ def test_import_history_uses_compact_boundary_without_consuming_live_chat(settin
          'created_at':'2026-09-26T12:01:00Z'}],source='live')
     task=asyncio.run(advance(settings.database,include_recent=True))
     assert task['role']=='track_router'
-    assert {item['content'] for item in task['request']['messages']}=={'new question','new answer'}
+    assert set(router_texts(task))=={'new question','new answer'}
 
 def test_completed_import_can_be_released_into_event_pipeline(settings):
     client=TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'})
@@ -465,9 +492,24 @@ def test_completed_import_can_be_released_into_event_pipeline(settings):
     assert next(row for row in after if row['id']==preview['id'])['event_boundary_active'] is False
     task=asyncio.run(advance(settings.database,include_recent=True))
     assert task['role']=='track_router'
-    assert {row['content'] for row in task['request']['messages']}=={'  original 0\n','  original 1\n'}
+    assert set(router_texts(task))=={'  original 0\n','  original 1\n'}
     again=client.post('/v1/imports/'+preview['id']+'/include-in-events',json={})
     assert again.status_code==200 and again.json()['released'] is False
+
+
+def test_legacy_file_markers_migrate_without_reopening_released_uploads(settings):
+    from serein.imports import initialize_imports
+    initialize_imports(settings.database)
+    with Store(settings.database) as store:
+        store.conn.execute("INSERT INTO pipeline_import_boundaries(upload_id,released) VALUES ('released',1)")
+        store.conn.executemany('INSERT INTO raw_processing VALUES (?,?,?)',[
+            (1,'file-import:held','archived_only'),(2,'file-import:released','archived_only'),
+            (3,'legacy-originals:backup','archived_only'),(4,'file-import:done','settled')])
+    initialize_imports(settings.database)
+    initialize_imports(settings.database)
+    with Store(settings.database,read_only=True) as store:
+        assert dict(store.conn.execute('SELECT upload_id,released FROM pipeline_import_boundaries'))=={'held':0,'released':1}
+        assert [row[0] for row in store.conn.execute('SELECT raw_id FROM raw_processing ORDER BY raw_id')]==[3,4]
 
 
 def test_legacy_import_without_archived_marker_stays_released(settings):
@@ -502,7 +544,7 @@ def test_import_summary_choice_runs_without_automatic_switch(settings):
     assert again['task']['run_id']==task['run_id']
     result=asyncio.run(work(settings,'pipeline',task['arguments']))
     assert result['role']=='track_router'
-    assert {row['content'] for row in result['request']['messages']}=={'  original 0\n','  original 1\n'}
+    assert set(router_texts(result))=={'  original 0\n','  original 1\n'}
     from serein.imports import release_imported_originals
     with pytest.raises(ValueError,match='不能再跳过'):
         release_imported_originals(settings.database,preview['id'],skip=True)
@@ -574,7 +616,7 @@ def test_skip_only_affects_selected_import_and_not_live_originals(settings):
         {'source_event_id':'new-live-answer','session_id':'live','role':'assistant',
          'text':'Synthetic live answer','created_at':'2026-09-26T12:01:00Z'}],source='live')
     task=asyncio.run(advance(settings.database,include_recent=True))
-    assert [row['content'] for row in task['request']['messages']]==['Synthetic live message','Synthetic live answer']
+    assert router_texts(task)==['Synthetic live message','Synthetic live answer']
     with Store(settings.database,read_only=True) as store:
         assert store.conn.execute('SELECT count(*) FROM raw_events').fetchone()[0]==6
         assert store.conn.execute('SELECT count(*) FROM pipeline_import_boundaries WHERE released=0').fetchone()[0]==2

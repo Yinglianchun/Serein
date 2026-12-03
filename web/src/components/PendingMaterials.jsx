@@ -109,7 +109,7 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
   }
   const open=items.filter(item=>['open','running'].includes(item.status));
   const finished=items.filter(item=>!['open','running'].includes(item.status));
-  const lastOutput=detail?.last_error||detail?.last_attempt;
+  const lastOutput=detail?.last_attempt||detail?.last_error;
   const attempts=(work??observedWork)?.attempts||[];
   const attemptBatch=attempts.length?items.find(item=>item.batch_id===attempts[0].batch_id):null;
   const longest=attemptBatch?.locator?.longest_message;
@@ -129,7 +129,7 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
       if(item.status==='running'&&workStatus!=='queued')waitMessage='本批已在处理中，请等待状态更新。';
       if(busy)waitMessage='正在处理刚才的操作，请稍候…';
       const recoveryDisabled=Boolean(waitMessage);
-      return <article key={item.id} className="pending-material" aria-label={`待办 ${item.id}`}><h4>待办 {item.id} · {item.kind==='writing'?'已切分待补写':'待归线／切分修复'}</h4>
+      return <article key={item.id} className="pending-material" aria-label={`待办 ${item.id}`}><h4>待办 {item.id} · {item.resume_requires_replan?'已切分，等待后续材料':item.kind==='writing'?'已切分待补写':'待归线／切分修复'}</h4>
       <p>{item.summary||'归线尚未完成'} · {item.originals} 条原话 · {item.original_chars.toLocaleString()} 字符</p>
       {item.locator?.first_raw_id!==undefined&&<>
         <p className="pending-material__meta">{item.locator.timestamp_source==='import_time'?'导入记录时间：':''}{dateLabel(item.locator.first_at)} 至 {dateLabel(item.locator.last_at)}（北京时间）<br/>
@@ -141,9 +141,9 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
       </>}
       {item.reason!==item.last_attempt?.error&&<p className="pending-material__reason">{displayPipelineReason(item.reason)}</p>}
       {item.last_attempt&&<p>最后步骤：<AttemptSummary attempt={item.last_attempt}/></p>}
-      <p className="pending-material__reason" role="status">{waitMessage||'可以继续整理这批材料。'}</p>
+      <p className="pending-material__reason" role="status">{waitMessage||(item.resume_requires_replan?'本批原话全部暂缓。可以等待后续材料，也可以重新切分。':'可以继续整理这批材料。')}</p>
       <div className="settings-actions"><button type="button" disabled={loadingId===item.id} onClick={()=>read(item.id)}>{loadingId===item.id?'正在读取原话…':'查看原话与最后输出'}</button>
-        <button type="button" disabled={recoveryDisabled} onClick={()=>resume(item.id)}>{item.last_attempt?.error?'从失败步骤继续':'继续整理这批材料'}</button>
+        {!item.resume_requires_replan&&<button type="button" disabled={recoveryDisabled} onClick={()=>resume(item.id)}>{item.last_attempt?.error?'从失败步骤继续':'继续整理这批材料'}</button>}
         <button type="button" disabled={recoveryDisabled} onClick={()=>resume(item.id,true)}>{item.kind==='unrouted'?'重新归线':'重新切分，保留归线'}</button>
         <button type="button" disabled={recoveryDisabled} onClick={()=>previewRecovery(item)}>按更小材料重新整理</button>
         {item.can_skip&&<button type="button" disabled={recoveryDisabled} onClick={()=>previewRecovery(item,'skip')}>跳过本批，保留原话</button>}
@@ -169,9 +169,12 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
         <header><strong>{roleNames[message.role]||message.role||'原话'} · raw:{message.id??'—'}</strong><span>{dateLabel(message.created_at)}{message.metadata?.timestamp_source==='import_time'?' · 导入记录时间':''}</span></header>
         {(message.content||'').length>1200?<details><summary>{message.content.slice(0,160)}… · 展开完整原话（{message.content.length.toLocaleString()} 字符）</summary><pre>{message.content}</pre></details>:<pre>{message.content||'（此条没有文字正文）'}</pre>}
       </article>)}</div>
-      <h5>{detail.last_error?'最后一次错误输出':'最后一次模型输出'}</h5>
+      <h5>{lastOutput?.error?'最后一次错误输出':'最后一次模型输出'}</h5>
       {lastOutput?<><p>{stageName(lastOutput.role)} · {displayPipelineReason(lastOutput.error)||'已返回结果'}{lastOutput.created_at?` · ${dateLabel(lastOutput.created_at)}`:''}</p>
         {lastOutput.output_text?<pre className="pending-output">{lastOutput.output_text}</pre>:<p>这次没有收到模型输出正文，错误记录已保留。</p>}</>:<p>这批还没有模型返回记录。</p>}
+      {detail.last_error&&detail.last_error.id!==lastOutput?.id&&<details><summary>查看上一次错误</summary>
+        <p>{stageName(detail.last_error.role)} · {displayPipelineReason(detail.last_error.error)}</p>
+        {detail.last_error.output_text&&<pre className="pending-output">{detail.last_error.output_text}</pre>}</details>}
       <details className="settings-disclosure"><summary>阶段结果与技术记录</summary><p>批次编号：<code>{detail.batch_id||'未记录'}</code> · 已保留 {detail.jobs?.filter(job=>job.output!==null).length??0} 个阶段结果。</p><pre className="pending-output">{JSON.stringify(detail,null,2)}</pre></details>
     </section>}
     {notice&&<p role="status">{notice}</p>}

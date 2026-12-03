@@ -32,6 +32,21 @@ def upload(settings,count=60):
     return stage(settings.database,content(count),'synthetic.json','conversation',False)
 
 
+def test_listing_recovers_only_the_expired_import(settings):
+    client=TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'})
+    active,expired,idle=[upload(settings,count)['id'] for count in (1,2,3)]
+    with Store(settings.database) as store:
+        for key,lease in ((active,4102444800),(expired,0)):
+            task={'id':'import:'+key,'status':'running','lease_until':lease}
+            store.conn.execute('INSERT INTO background_state VALUES (?,?)',('work:'+task['id'],encode(task)))
+    rows={row['id']:row['task']['status'] for row in client.get('/v1/imports').json()['items']}
+    assert rows=={active:'running',expired:'interrupted',idle:'idle'}
+    with Store(settings.database,read_only=True) as store:
+        saved={key:json.loads(value)['status'] for key,value in store.conn.execute(
+            "SELECT name,value_json FROM background_state WHERE name LIKE 'work:import:%'")}
+        assert saved=={'work:import:'+active:'running','work:import:'+expired:'interrupted'}
+
+
 def test_preview_stores_ordered_input_and_reports_without_decoding_the_full_file(settings,monkeypatch):
     task=upload(settings,1000)
     with Store(settings.database) as store:

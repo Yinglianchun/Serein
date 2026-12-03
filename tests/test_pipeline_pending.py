@@ -15,6 +15,51 @@ async def insufficient(role,request):
     return {'evidence_sufficient':False,'self_review':{}} if role=='event_writer' else output_for(role,request)
 
 
+def test_unchanged_deferred_cut_does_not_create_another_batch(settings):
+    ingest(settings)
+    save_settings(settings.database,{'pipeline':{'round_gate_enabled':True}})
+    async def one_round(role,request):
+        assert role!='event_writer'
+        output=output_for(role,request)
+        if role=='event_curator':
+            output['decision_review']['events'][0]['admission']={'closed_by':None}
+        return output
+    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=one_round))
+    assert result['pending']==2 and result['events']==0
+    with Store(settings.database) as store:
+        item=pending.entries(store.conn)[0]
+        assert '当前 1 轮完整交流，需要 2 轮' in item['reason']
+        before=store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]
+    with pytest.raises(ValueError,match='重新切分'):
+        pending.resume(settings.database,item['id'])
+    with Store(settings.database) as store:
+        assert pending.entries(store.conn)[0]['resume_requires_replan']
+        assert store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]==before
+    assert pending.resume(settings.database,item['id'],replan=True)['status']=='resumed'
+
+
+@pytest.mark.parametrize(('content','finish','diagnosis'),[
+    ('{\n  "events":','length','第 2 行、第 12 列无法解析，上游报告输出长度已达上限'),
+    ('{bad','stop','第 1 行、第 2 列无法解析。'),
+    ([{'type':'text','text':'bad'}],'stop','message.content 不是文本'),
+])
+def test_unreadable_response_records_reason_and_preserves_retry_budget(settings,monkeypatch,content,finish,diagnosis):
+    ingest(settings)
+    save_settings(settings.database,{
+        'models':[{'id':'synthetic','model':'synthetic','api_key':'test','base_url':'https://synthetic.invalid/v1'}],
+        'assignments':{role:'synthetic' for role in p.ROLES},'pipeline':{'execution_mode':'api'}})
+    async def reply(*args,**kwargs):
+        return {'choices':[{'message':{'content':content},'finish_reason':finish}]}
+    monkeypatch.setattr('serein.model_runtime.complete',reply)
+    result=asyncio.run(p.advance(settings.database,include_recent=True))
+    assert result['status']=='retained' and result['failures']==3
+    with Store(settings.database,read_only=True) as store:
+        rows=store.conn.execute('SELECT output_text,error FROM pipeline_attempts').fetchall()
+        assert len(rows)==3 and all(diagnosis in row['error'] for row in rows)
+        assert all((row['output_text']==content if isinstance(content,str) else json.loads(row['output_text'])==content) for row in rows)
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0]==0
+
+
 def test_curator_unknown_field_is_retained_without_writing(settings):
     ingest(settings)
     calls=[]
@@ -42,6 +87,21 @@ def retained(settings):
     result=asyncio.run(p.advance(settings.database,include_recent=True,runner=insufficient))
     assert result['events']==0 and result['pending']==2
     with Store(settings.database) as store:return pending.entries(store.conn)[0]
+
+
+@pytest.mark.parametrize(('change','reason'),[
+    ("UPDATE raw_events SET text='revised original' WHERE id=2",'已变化'),
+    ("INSERT INTO raw_processing VALUES (2,'other-batch','settled')",'已结算'),
+    ("UPDATE pipeline_pending_materials SET source_ids_json='[1,2,999]'",'已变化'),
+])
+def test_resume_requires_all_frozen_originals_before_copying_jobs(settings,change,reason):
+    item=retained(settings)
+    with Store(settings.database) as store:store.conn.execute(change)
+    with pytest.raises(ValueError,match=reason):
+        pending.resume(settings.database,item['id'])
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]==1
+        assert store.conn.execute('SELECT status FROM pipeline_pending_materials').fetchone()[0]=='open'
 
 
 def adopting(*,background=False,writer_fails=False):

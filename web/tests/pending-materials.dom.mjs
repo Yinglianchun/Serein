@@ -22,7 +22,8 @@ const item={id:17,batch_id:'synthetic',status:'open',kind:'writing',reason:'Synt
 globalThis.fetch=async(url,options={})=>{
   requests.push({url,body:options.body?JSON.parse(options.body):null});let result;
   if(url.endsWith('/pending/17'))result={id:17,batch_id:'synthetic',messages:[{id:101,role:'user',content:'SYNTHETIC_ORIGINAL'},
-    {id:102,role:'assistant',content:'L'.repeat(2000)}],last_attempt:{output_text:'SYNTHETIC_BAD_OUTPUT'}};
+    {id:102,role:'assistant',content:'L'.repeat(2000)}],last_attempt:{id:2,output_text:'SYNTHETIC_LATEST_OUTPUT'},
+    last_error:{id:1,error:'Synthetic earlier error',output_text:'SYNTHETIC_BAD_OUTPUT'}};
   else if(url.endsWith('/resume-pending'))result={status:busy?'busy':'resumed'};
   else if(url.endsWith('/next'))result={status:'queued'};
   else if(url.endsWith('/status'))result={pending_materials:[{...item,status:skipped?'resolved_skipped':'resolved',resolved_event_ids:skipped?[]:['event-synthetic']}]};
@@ -40,7 +41,11 @@ test('pending summaries do not fetch originals until explicitly opened',async()=
   await render();assert.match(document.body.textContent,/已切分待补写/);assert(!requests.length);
   assert.match(document.body.textContent,/book-chat/);assert.match(document.body.textContent,/raw:101/);assert.match(document.body.textContent,/FIRST_SNIPPET/);
   assert(!document.body.textContent.includes('SYNTHETIC_ORIGINAL'));
-  await click('查看原话与最后输出');assert.match(document.body.textContent,/SYNTHETIC_BAD_OUTPUT/);assert.match(document.body.textContent,/SYNTHETIC_ORIGINAL/);
+  await click('查看原话与最后输出');assert.match(document.body.textContent,/SYNTHETIC_ORIGINAL/);
+  const detail=document.querySelector('.pending-material-detail');
+  assert.equal(detail.querySelector('.pending-output').textContent,'SYNTHETIC_LATEST_OUTPUT');
+  const previous=[...detail.querySelectorAll('details')].find(node=>node.querySelector('summary')?.textContent==='查看上一次错误');
+  assert(!previous.open);assert.match(previous.textContent,/SYNTHETIC_BAD_OUTPUT/);
   assert.equal(document.querySelectorAll('.pending-originals article').length,2);
   assert.equal(document.querySelector('.pending-originals article pre').textContent,'SYNTHETIC_ORIGINAL');
 });
@@ -49,6 +54,15 @@ test('continuing a pending item sends its id and starts work only after resume',
 });
 test('a busy pipeline does not start another task',async()=>{
   await render();busy=true;await click('从失败步骤继续');busy=false;assert(!requests.some(r=>r.url.endsWith('/next')));assert.match(document.body.textContent,/整理正在运行/);
+});
+
+test('a fully deferred cut offers inspection and explicit replanning',async()=>{
+  await render('idle',[],{...item,resume_requires_replan:true});
+  assert.match(document.querySelector('.pending-material [role=status]').textContent,/本批原话全部暂缓/);
+  assert(!button('继续整理这批材料')&&!button('从失败步骤继续'));
+  assert(!button('查看原话与最后输出').disabled);
+  await click('重新切分，保留归线');
+  assert.deepEqual(requests[0].body,{pending_id:17,replan:true});
 });
 test('smaller batches require preview and an explicit confirmation',async()=>{
   await render();await click('按更小材料重新整理');assert(!requests.some(r=>r.url.endsWith('/rebatch')));await click('确认拆小并整理');assert.deepEqual(requests.find(r=>r.url.endsWith('/rebatch')).body,{batch_id:'synthetic',max_input_chars:5000,confirm:'REBATCH_PIPELINE_BATCH'});

@@ -65,13 +65,24 @@ def test_saved_transcript_survives_expired_external_original(settings, monkeypat
     assert request['images'] == [] and request['image_input_mode'] == 'transcriptions_only'
     assert {row['source_message_id'] for row in request['curator_image_transcriptions']} == (
         {3} if add_new_image else set())
-    assert {row['source_message_id'] for row in curators[-1]['curator_image_transcriptions']} == (
-        {1, 3} if add_new_image else {1})
+    assert {row['source_message_id'] for row in curators[-1].get('curator_image_transcriptions', [])} == (
+        {3} if add_new_image else set())
     with Store(settings.database, read_only=True) as store:
         cached = json.loads(store.conn.execute('SELECT image_transcription_json FROM raw_events WHERE id=1').fetchone()[0])
         sources = store.conn.execute('SELECT session_id,message_id FROM fact_event_sources WHERE item_id IN '
             "(SELECT item_id FROM fact_events WHERE status='active')").fetchall()
-    assert cached['items'][0]['source_fingerprint']
+    assert cached['items'][0]['text'] == 'Synthetic cover title'
+    if not legacy:
+        assert cached['items'][0]['source_fingerprint']
+    # The later summary reads only its new inputs. Explicitly revisit the older
+    # receipt to check reuse for both legacy and fingerprinted raw rows.
+    prior = p.image_source_messages(settings.database, [{'id':1}])
+    refs, _ = p.writer_images(prior, {1})
+    receipts = transcribed_image_receipts(prior, refs)
+    from serein.image_transcription import reusable_transcriptions
+    reused = reusable_transcriptions(settings.database, prior, receipts)
+    assert [(r['source_message_id'],r['text']) for r in reused] == [(1,'Synthetic cover title')]
+    assert reads == [remote]
     assert set(map(tuple, sources)) == {(window, window + '-' + role)
                                       for window in ('earlier', 'later') for role in ('user', 'reply')}
 

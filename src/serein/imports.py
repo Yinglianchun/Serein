@@ -16,6 +16,10 @@ LARGE_BATCH_SIZE=250
 MAX_BATCH_CHARS=1_000_000
 
 
+def first_id(*values):
+    return next((str(value) for value in values if value is not None and value!=''),None)
+
+
 def timestamp(value, fallback):
     if value in (None,''):return fallback
     if isinstance(value,(int,float)) or (isinstance(value,str) and re.fullmatch(r'\d+(?:\.\d+)?',value)):
@@ -76,8 +80,12 @@ def parse_file(content,filename,names,mode='auto',stamp=None):
     extension=Path(filename).suffix.lower()
     stripped=content.lstrip('\ufeff \r\n\t')
     if extension=='.jsonl':
-        try:data=[json.loads(line) for line in stripped.splitlines() if line.strip()]
-        except ValueError as exc:raise ValueError('JSONL 格式错误：'+str(exc)) from None
+        data=[]
+        for number,line in enumerate(content.removeprefix('\ufeff').splitlines(),1):
+            if not line.strip():continue
+            try:data.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f'JSONL 第 {number} 行、第 {exc.colno} 列格式错误：{exc.msg}') from None
     elif extension=='.json' or stripped.startswith(('{','[')):
         try:data=json.loads(stripped)
         except ValueError as exc:raise ValueError('JSON 格式错误：'+str(exc)) from None
@@ -121,8 +129,8 @@ def parse_file(content,filename,names,mode='auto',stamp=None):
     if isinstance(data,list) and data and all(isinstance(row,dict) and ('role' in row or 'sender' in row) for row in data):
         # JSONL may carry multiple sessions; preserve their explicit separation.
         groups={}
-        for row in data:groups.setdefault(str(row.get('session_id') or row.get('conversation_id') or 'file'),[]).append(row)
-        data=[{'messages':rows,**({'id':key} if key!='file' else {})} for key,rows in groups.items()]
+        for row in data:groups.setdefault(first_id(row.get('session_id'),row.get('conversation_id')),[]).append(row)
+        data=[{'messages':rows,'id':key} for key,rows in groups.items()]
     conversations=data if isinstance(data,list) else [data]
     entries=[];formats=set();skipped=0;missing_times=0
     for conversation in conversations:
@@ -134,11 +142,19 @@ def parse_file(content,filename,names,mode='auto',stamp=None):
         else:raise ValueError('无法识别聊天记录，请提供 Claude、ChatGPT、SillyTavern、messages/events 或带角色的文本导出')
         if not isinstance(messages,list):raise ValueError('messages 必须是列表')
         formats.add(fmt)
-        session=str(conversation.get('uuid') or conversation.get('id') or conversation.get('conversation_id') or
-                    conversation.get('session_id') or 'file-'+digest(encode(messages))[:24])
+        default_session=first_id(conversation.get('uuid'),conversation.get('id'),conversation.get('conversation_id'),
+                                 conversation.get('session_id'))
+        positions={}
         native_ids={};hidden=0;position_ids=0;colliding_times=0
         for index,message in enumerate(messages):
             if not isinstance(message,dict):raise ValueError('消息必须是对象')
+            session=default_session
+            if fmt in ('messages','raw'):
+                session=first_id(message.get('session_id'),message.get('conversation_id')) or default_session
+            if session is None:
+                default_session=session='file-'+digest(encode(messages))[:24]
+            position=positions.get(session,0)
+            positions[session]=position+1
             author=message.get('author',{});author=author if isinstance(author,dict) else {}
             if fmt=='sillytavern':
                 if not isinstance(message.get('is_user'),bool) or not isinstance(message.get('mes'),str):
@@ -153,7 +169,7 @@ def parse_file(content,filename,names,mode='auto',stamp=None):
             original_time=message.get('send_date') if fmt=='sillytavern' else message.get('created_at',message.get('create_time',message.get('timestamp',message.get('time'))))
             if original_time in (None,''):missing_times+=1
             created=timestamp(original_time,stamp)
-            message_id=message.get('uuid') or message.get('id') or message.get('source_event_id') or message.get('message_id')
+            message_id=first_id(message.get('uuid'),message.get('id'),message.get('source_event_id'),message.get('message_id'))
             if fmt=='sillytavern':
                 hidden+=message.get('is_system') is True
                 if not message_id and original_time not in (None,''):
@@ -161,7 +177,7 @@ def parse_file(content,filename,names,mode='auto',stamp=None):
                     message_id='send-date:'+key+':'+str(ordinal)
                     colliding_times+=ordinal>0
                 elif not message_id:position_ids+=1
-            message_id=str(message_id or f'position-{index}')
+            message_id=str(message_id or f'position-{position}')
             entries.append({'source':'import-'+fmt,'source_event_id':digest(encode([session,message_id])),
                 'session_id':session,'conversation_id':session,'role':role,'text':text,
                 'created_at':created,'metadata':{'original_message_id':message_id,
@@ -239,12 +255,12 @@ def initialize_imports(database):
             for row in store.conn.execute('SELECT id FROM file_imports WHERE total IS NULL').fetchall():
                 data=json.loads(store.conn.execute('SELECT payload_json FROM file_imports WHERE id=?',(row['id'],)).fetchone()[0])
                 save_entries(store,row['id'],data)
-        marker=store.conn.execute("SELECT 1 FROM background_state WHERE name='tagging_outbox_seeded_v1'").fetchone()
-        if not marker:
-            store.conn.execute("INSERT OR IGNORE INTO tagging_outbox(document_id) "
-                "SELECT id FROM documents WHERE kind IN ('event','scene') AND lifecycle='active'")
-            store.conn.execute("INSERT INTO background_state(name,value_json) VALUES ('tagging_outbox_seeded_v1','{\"status\":\"done\"}')")
-        archive_imported_originals(store.conn)
+            marker=store.conn.execute("SELECT 1 FROM background_state WHERE name='tagging_outbox_seeded_v1'").fetchone()
+            if not marker:
+                store.conn.execute("INSERT OR IGNORE INTO tagging_outbox(document_id) "
+                    "SELECT id FROM documents WHERE kind IN ('event','scene') AND lifecycle='active'")
+                store.conn.execute("INSERT INTO background_state(name,value_json) VALUES ('tagging_outbox_seeded_v1','{\"status\":\"done\"}')")
+            archive_imported_originals(store.conn)
 
 
 def save_entries(store,identifier,data):
@@ -274,11 +290,13 @@ def archive_imported_originals(conn, upload_id=None):
     # Migrate the old per-message markers before removing them. One upload boundary
     # replaces hundreds or thousands of archived_only rows and can later be released
     # without rewriting the raw archive.
-    conn.execute("""INSERT OR IGNORE INTO pipeline_import_boundaries(upload_id)
-        SELECT DISTINCT substr(operation_id,13) FROM raw_processing
-        WHERE outcome='archived_only' AND operation_id LIKE 'file-import:%'""")
-    conn.execute("""DELETE FROM raw_processing
-        WHERE outcome='archived_only' AND operation_id LIKE 'file-import:%'""")
+    conn.execute("CREATE INDEX IF NOT EXISTS raw_processing_archived_only ON raw_processing(operation_id COLLATE NOCASE) WHERE outcome='archived_only'")
+    if conn.execute("SELECT 1 FROM raw_processing WHERE outcome='archived_only' AND operation_id LIKE 'file-import:%' LIMIT 1").fetchone():
+        conn.execute("""INSERT OR IGNORE INTO pipeline_import_boundaries(upload_id)
+            SELECT DISTINCT substr(operation_id,13) FROM raw_processing
+            WHERE outcome='archived_only' AND operation_id LIKE 'file-import:%'""")
+        conn.execute("""DELETE FROM raw_processing
+            WHERE outcome='archived_only' AND operation_id LIKE 'file-import:%'""")
     if upload_id:
         conn.execute("""INSERT OR IGNORE INTO pipeline_import_boundaries(upload_id,released)
             SELECT ?,0 WHERE EXISTS (

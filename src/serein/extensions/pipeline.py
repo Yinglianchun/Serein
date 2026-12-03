@@ -77,10 +77,10 @@ def initialize(database):
         initialize_recovery(store.conn)
         with store.transaction(immediate=True):
             pending_materials.initialize(store.conn)
+            from ..imports import archive_imported_originals
+            archive_imported_originals(store.conn)
         from ..image_transcription import initialize_failures
         initialize_failures(store.conn)
-        from ..imports import archive_imported_originals
-        archive_imported_originals(store.conn)
         # Imported history uses a compact upload boundary rather than thousands
         # of per-message raw_processing rows. Retire only unfinished frozen plans
         # that crossed one of those explicit boundaries.
@@ -1462,7 +1462,11 @@ async def job(database,batch,request,key,runner):
                      'response_format':{'type':'json_object'}}),timeout=policy['timeout_seconds']+20)
                 received=True
                 choice=response['choices'][0]
-                raw=choice['message'].get('content') or ''
+                raw=choice['message'].get('content')
+                if raw is None:raw=''
+                if not isinstance(raw,str):
+                    raw=encode(raw)
+                    raise ValueError('上游返回的 message.content 不是文本，无法读取阶段结果。')
                 if not str(raw).strip():
                     usage=response.get('usage') or {}
                     details=usage.get('completion_tokens_details') or {}
@@ -1474,7 +1478,14 @@ async def job(database,batch,request,key,runner):
                         if reasoning_tokens is not None:
                             suffix+=f'，其中思考使用 {reasoning_tokens} tokens'
                     raise ValueError('模型未返回最终 JSON 内容'+suffix)
-                output=prepare_stage_output(request,json.loads(raw))
+                try:
+                    decoded=json.loads(raw)
+                except json.JSONDecodeError as error:
+                    reason=f'模型回复的 JSON 在第 {error.lineno} 行、第 {error.colno} 列无法解析'
+                    if choice.get('finish_reason')=='length':
+                        reason+='，上游报告输出长度已达上限'
+                    raise ValueError(reason+'。') from error
+                output=prepare_stage_output(request,decoded)
                 validate(request,output)
                 record_attempt(database,identifier,raw,model=model['model'],prompt_chars=prompt_chars)
                 break
@@ -1760,8 +1771,19 @@ def settle(database,batch,data,routed,plans):
             reasons = [f'本轮尚有 {len(remaining)} 条原话未结算']
             if remaining & deferred:
                 reasons.append(f'{len(remaining & deferred)} 条原话在切分阶段暂缓')
+            for _,plan,_ in plans:
+                for receipt in plan.get('admission_receipts',[]):
+                    if receipt['disposition']=='defer' and remaining.intersection(receipt['source_ids']):
+                        explanation=('普通交流轮次门槛：仍有原话在等回复' if receipt['waiting_reply'] else
+                                     f"普通交流轮次门槛：当前 {receipt['rounds']} 轮完整交流，需要 {receipt['minimum']} 轮")
+                        if explanation not in reasons:reasons.append(explanation)
             insufficient = {mid for _, _, results in plans for event, written in results
-                            if not written['evidence_sufficient'] for mid in event['source_message_ids']}
+                            if not written['evidence_sufficient'] and not written.get('no_new_sources') for mid in event['source_message_ids']}
+            covered={mid for entry in result['no_new_source_deferrals'] for mid in entry['defer_source_message_ids']}
+            covered.update(mid for _,_,results in plans for event,written in results
+                           if written.get('no_new_sources') for mid in event['source_message_ids'])
+            if remaining & covered:
+                reasons.append('已有 Event 已涵盖这些原话，未调用 Writer 追加正文')
             if remaining & insufficient:
                 reasons.append(f'Writer 判断涉及 {len(remaining & insufficient)} 条原话的事件证据不足')
             if saved_ids:
@@ -1904,7 +1926,7 @@ async def first_event_writer_pass(database,batch,component,plan,index,runner):
         inherited={key for base in component['base_event_candidates']
                    for key in base['source_message_ids']}
         if event['base_event_ids'] and not (set(event['source_message_ids']) & (stable-inherited)):
-            return event,{'evidence_sufficient':False},{'curator_image_transcriptions':[]},[]
+            return event,{'evidence_sufficient':False},{'no_new_sources':True},[]
         owned=[by_id[key] for key in event['source_message_ids']
                if not event.get('append_only') or key in stable - inherited]
         request=request_for(database,batch,'event_writer',messages=owned,event=event,component=component)
@@ -2036,7 +2058,8 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
                             persist_transcriptions(database,reading['curator_image_transcriptions'])
                     request=request_for(database,batch,'event_writer',messages=owned,event=event,component=reading,context_read=True)
                     written=await job(database,batch,request,f'event_writer:{index}:{ordinal}:context',runner)
-                written={key:value for key,value in written.items() if key!='result_or_unfinished'}
+                written={key:value for key,value in written.items() if key not in ('result_or_unfinished','no_new_sources')}
+                if request.get('no_new_sources'):written['no_new_sources']=True
                 written['curator_image_transcriptions']=request.get('curator_image_transcriptions',[])
                 event_results.append((event,written))
             plans.append((component,plan,event_results))

@@ -32,6 +32,14 @@ def status(database,key):
         return value
 
 
+def read_status(store,key):
+    value=_get(store,key)
+    if value['status']=='running' and _recover(value)['status']=='interrupted':
+        # A heartbeat may have renewed the lease since this read.
+        return status(store.path,key)
+    return value
+
+
 def _queue(value,arguments):
     value.pop('followup_arguments',None)
     value.update(status='queued',stage='queued',error='',arguments=arguments or {},run_id=uuid4().hex,
