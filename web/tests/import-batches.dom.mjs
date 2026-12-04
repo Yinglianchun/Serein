@@ -10,15 +10,21 @@ const dom=new JSDOM('<div id="root"></div>',{url:'http://synthetic.invalid',pret
 for(const key of ['window','document','navigator','HTMLElement','Event','Node'])
   Object.defineProperty(globalThis,key,{value:dom.window[key],configurable:true});
 globalThis.IS_REACT_ACT_ENVIRONMENT=true;
-let poll,root,historyReads=0;
+dom.window.requestAnimationFrame=callback=>setTimeout(callback,0);
+let poll,root,historyReads=0,statusScrolls=0;
+dom.window.HTMLElement.prototype.scrollIntoView=function(){assert.equal(this.getAttribute('role'),'status');statusScrolls++;};
 const interval=globalThis.setInterval,clear=globalThis.clearInterval;
 globalThis.setInterval=fn=>{poll=fn;return 1;};globalThis.clearInterval=()=>{};
 const job={id:'synthetic-upload',filename:'Synthetic history.json',format:'messages',sessions:1,total:1000,
   status:'ready',processed:0,inserted:0,duplicate:0,failed:0,errors:[],warnings:[],preview:[],event_boundary_active:true};
-const requests=[];
+const requests=[],previewRequests=[];
 globalThis.fetch=async(url,options={})=>{
   let data;
   if(url==='/__serein/imports'){historyReads++;data={items:[job],tagging:{}};}
+  else if(url==='/__serein/imports/preview'){
+    const args=JSON.parse(options.body);previewRequests.push(args);
+    data={...job,id:'synthetic-preview',filename:args.filename,status:'ready',task:null};
+  }
   else if(url.endsWith('/continue')){
     const args=JSON.parse(options.body);requests.push(args);
     job.task={status:'queued',arguments:args};data=job.task;
@@ -58,7 +64,35 @@ try{
   assert.doesNotMatch(document.body.textContent,/预计还需/);
   await act(async()=>{root.unmount();root=mount();await wait();});
   assert.equal(toggle().checked,true,'Reload keeps the saved import choice');
-  console.log('PASS import DOM: explicit opt-in, request body, running controls, approximate ETA, pause and reload');
+  const input=document.querySelector('input[type="file"]'),upload=document.querySelector('.import-upload');
+  const format=document.querySelector('select'),tagging=document.querySelector('input[role="switch"]');
+  await act(async()=>{format.value='conversation';format.dispatchEvent(new Event('change',{bubbles:true}));tagging.click();});
+  const priorPreview=document.querySelector('.import-preview').textContent;
+  let reads=0;
+  const database={name:'serein-backup.db',size:40_000_000,text:async()=>{reads++;throw new Error('Database must not be read');}};
+  const drop=new Event('drop',{bubbles:true,cancelable:true});
+  Object.defineProperty(drop,'dataTransfer',{value:{files:[database]}});
+  await act(async()=>{upload.dispatchEvent(drop);await wait();});
+  const recovery=()=>document.querySelector('a[href*="deployment-guide.md"]');
+  assert.match(document.querySelector('[role="status"]').textContent,/\.db.*不能从聊天导入.*文件未上传.*停服.*现有数据副本/);
+  assert.equal(reads,0);assert.equal(previewRequests.length,0);assert.equal(statusScrolls,1);
+  assert.equal(recovery().getAttribute('href'),'https://github.com/Yinglianchun/Serein/blob/main/docs/deployment-guide.md#8-数据在哪里与如何备份');
+  Object.defineProperty(input,'files',{value:[{...database,name:'BACKUP.DB',size:10}],configurable:true});
+  await act(async()=>{input.dispatchEvent(new Event('change',{bubbles:true}));await wait();});
+  assert(recovery(),'A .DB received through the file input also shows recovery advice');
+  assert.equal(reads,0);assert.equal(previewRequests.length,0);assert.equal(input.value,'');
+  assert.equal(input.accept,'.json,.jsonl,.md,.txt');
+  assert.equal(format.value,'conversation');assert.equal(tagging.checked,false);
+  assert.equal(document.querySelector('.import-preview').textContent,priorPreview,'Rejected backup preserves the current import');
+  for(const filename of ['history.json','history.jsonl','history.md','history.txt']){
+    const content='Synthetic conversation '+filename;
+    Object.defineProperty(input,'files',{value:[{name:filename,size:content.length,text:async()=>content}],configurable:true});
+    await act(async()=>{input.dispatchEvent(new Event('change',{bubbles:true}));await wait();});
+    assert.deepEqual(previewRequests.at(-1),{filename,content,mode:'conversation',tagging:false});
+    assert.equal(recovery(),null,'A normal import clears the database-only notice');
+  }
+  assert.equal(previewRequests.length,4);assert.equal(statusScrolls,2,'Only rejected databases scroll the existing status into view');
+  console.log('PASS import DOM: opt-in, request body, running controls, ETA, pause/reload, database rejection and normal previews');
   await act(async()=>root.unmount());root=null;
 }finally{
   if(root)root.unmount();dom.window.close();

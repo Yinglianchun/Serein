@@ -30,7 +30,7 @@ export function LegacyMigration(){
       const url=URL.createObjectURL(blob),link=document.createElement('a');
       link.href=url;link.download='serein-backup.db';document.body.appendChild(link);
       link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),60_000);
-      setBackupMessage('备份已接收，已请求浏览器保存 serein-backup.db。');
+      setBackupMessage(<>已接收备份，已请求浏览器保存 <code>serein-backup.db</code>。这是实例数据库备份，不能从聊天导入。恢复请先停服并保留现有数据副本，详见<a className="settings-link" href="https://github.com/Yinglianchun/Serein/blob/main/docs/deployment-guide.md#8-数据在哪里与如何备份" target="_blank" rel="noreferrer">部署文档</a>。</>);
     }catch(error){setBackupMessage(error instanceof TypeError?'备份连接中断，请保持网络稳定后重试。':error.message||'备份下载未完成，请重试。');}
     finally{setBackupBusy(false);}
   }
@@ -108,7 +108,7 @@ export function LegacyMigration(){
     </section>;})}
     <p role="status">{message}</p>
     <div className="settings-actions"><button type="button" disabled={backupBusy} onClick={downloadBackup}>{backupBusy?'正在下载备份…':'下载当前数据库备份'}</button></div>
-    <p role="status">{backupMessage}</p>
+    {backupMessage&&<p role="status">{backupMessage}</p>}
     <p>旧库 ZIP 包含所选路径中的全部文件，可能含配置和密钥；数据库备份也包含记忆与模型密钥，请妥善保存。图片、向量索引和安装账号文件需随安装目录另行备份；数据库备份不是一键恢复整站的安装包。</p>
   </section>;
 }
