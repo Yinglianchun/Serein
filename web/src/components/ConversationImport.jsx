@@ -15,7 +15,7 @@ export function ConversationImport({onImported,active=true}) {
   const [dragging,setDragging]=useState(false);
   const [largeBatch,setLargeBatch]=useState(false);
   const running=['queued','running'].includes(job?.task?.status);
-  const mounted=useRef(true),notified=useRef(new Set()),polling=useRef(false);
+  const mounted=useRef(true),notified=useRef(new Set()),polling=useRef(false),statusRef=useRef(null);
   const [tagErrors,setTagErrors]=useState([]);
   useEffect(()=>{setLargeBatch(job?.task?.arguments?.large_batch===true);},[job?.id]);
   async function refresh() {
@@ -42,6 +42,11 @@ export function ConversationImport({onImported,active=true}) {
   },[active]);
   async function preview(file) {
     if(!file || busy)return;
+    if(/\.db$/i.test(file.name)){
+      setStatus(<>.db 数据库文件不能从聊天导入，文件未上传。恢复 Serein 实例请先停服并保留现有数据副本，详见<a className="settings-link" href="https://github.com/Yinglianchun/Serein/blob/main/docs/deployment-guide.md#8-数据在哪里与如何备份" target="_blank" rel="noreferrer">部署文档</a>。</>);
+      window.requestAnimationFrame(()=>statusRef.current?.scrollIntoView?.({block:'nearest'}));
+      return;
+    }
     if(file.size>32_000_000){setStatus('文件超过 32 MB，请按会话拆分后导入。');return;}
     setBusy(true);setStatus('正在识别文件…');
     try {
@@ -123,7 +128,7 @@ export function ConversationImport({onImported,active=true}) {
       {tags.failed>0&&<><button className="import-refresh" type="button" disabled={busy} onClick={()=>retryTagging(1)}>先重试 1 条</button>
         <button className="import-refresh" type="button" disabled={busy} onClick={()=>retryTagging()}>重试全部失败（{tags.failed} 条）</button></>}</p>}
     {tags.failed>0&&<p className="import-help">失败不会自动重试，原文与成功结果保留。模型可能已生成并计费，只是返回格式未通过校验；请先核对错误，再重试 1 条，确认成功后再处理其余失败项。</p>}
-    <p role="status">{status}</p>
+    <p role="status" ref={statusRef}>{status}</p>
     {tagErrors.map(item=><p className="import-error" key={item.document_id}>{item.document_id}：{item.error}</p>)}
   </div>;
 }
