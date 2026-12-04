@@ -154,6 +154,10 @@ def factory(services, options):
                         'source_message_id':row['source_event_id'] or str(row['id']),'role':row['role'],'created_at':stamp})
             has_processing = reader.store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='raw_processing'").fetchone()
             pending_clause = 'NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)' if has_processing else '1=1'
+            if reader.store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='pipeline_import_boundaries'").fetchone():
+                # Archive-only imports may have a compact boundary instead of per-message processing markers.
+                pending_clause += (" AND NOT EXISTS (SELECT 1 FROM pipeline_import_boundaries b "
+                    "WHERE b.upload_id=json_extract(r.metadata_json,'$.import_upload_id') AND b.released=0)")
             raw = reader.store.conn.execute('SELECT r.* FROM raw_events r WHERE '+READABLE+' AND '+pending_clause+
                 (' AND r.session_id=?' if source_session_id else '')+' ORDER BY r.id',
                 (source_session_id,) if source_session_id else ()).fetchall()
