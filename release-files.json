@@ -271,6 +271,7 @@
   "src/serein/recall/germany/resources/stopwords/query_keepwords.txt",
   "src/serein/recall/germany/utils.py",
   "src/serein/recall/index.py",
+  "src/serein/recall/lifecycle.py",
   "src/serein/recall/legacy_indexes.py",
   "src/serein/recall/passage_layouts.py",
   "src/serein/recall/passages.py",

@@ -71,6 +71,9 @@ def memory_status(settings):
         if not (effective.embedding and effective.reranker and effective.index
                 and effective.index.is_file() and effective.recall.get('routing_file')):
             return {'ready':False,'stage':stage,'reason':'memory_not_prepared'}
+        from .recall.lifecycle import reconcile_deleted
+        stage='index_lifecycle'
+        reconcile_deleted(effective)
         from .adapters.embedding import EmbeddingClient
         from .compat.publication import recall_policy_data
         from .recall.routing import validate_routes

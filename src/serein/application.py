@@ -53,6 +53,8 @@ class Services:
     def search(self, query, **options):
         if self._settings.index is None:
             raise ValueError("Search requires a configured index")
+        from .recall.lifecycle import reconcile_deleted
+        reconcile_deleted(self._settings)
         with Search(self._settings.database, self._settings.index) as search:
             return search.search(query, **options)
 
