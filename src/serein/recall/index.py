@@ -16,7 +16,35 @@ from ..core.store import digest, encode
 
 
 APPLICATION_ID = 0x53524931
+REMOVED_TABLE = 'lifecycle_removed_documents'
 PROFILE_KEYS = ("model", "provider_host", "document_instruction", "query_instruction", "max_chars")
+
+
+def confirmed_deleted(store):
+    ids = {row[0] for row in store.conn.execute("SELECT id FROM documents WHERE lifecycle='deleted'")}
+    # A tombstone cannot override a live restored row; absence alone is not proof.
+    ids.update(row[0] for row in store.conn.execute(
+        'SELECT t.document_id FROM deletions t LEFT JOIN documents d ON d.id=t.document_id WHERE d.id IS NULL'))
+    return ids
+
+
+def remember_deleted(conn, ids):
+    if not ids:
+        return
+    exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type='table'", (REMOVED_TABLE,)).fetchone()
+    previous = {row[0] for row in conn.execute(f'SELECT id FROM {REMOVED_TABLE}')} if exists else set()
+    new = set(ids) - previous
+    if new:
+        conn.execute(f'CREATE TABLE IF NOT EXISTS {REMOVED_TABLE}(id TEXT PRIMARY KEY)')
+        conn.executemany(f'INSERT INTO {REMOVED_TABLE} VALUES (?)', [(key,) for key in new])
+
+
+def check_index(conn):
+    if (conn.execute('PRAGMA application_id').fetchone()[0] != APPLICATION_ID
+            or conn.execute('PRAGMA user_version').fetchone()[0] != 1):
+        raise ValueError('Not a supported Serein search index')
+    if not conn.execute("SELECT 1 FROM settings WHERE key='build_counts'").fetchone():
+        raise ValueError('Search index build did not complete')
 
 
 def tokens(text):
@@ -92,6 +120,7 @@ def build_index(database, index, *, event_cache=None):
                     conn.execute("INSERT INTO terms VALUES (?,?,?)",
                                  (doc["id"], " ".join(tokens(doc["title"] or "")), " ".join(tokens(doc["body_md"]))))
                     counts[doc["kind"]] += 1
+                remember_deleted(conn, confirmed_deleted(reader.store))
                 if cache:
                     conn.execute("INSERT INTO settings VALUES ('embedding_profile',?)", (encode(profile),))
                     dimension = None
@@ -129,8 +158,12 @@ def refresh_index(database, index, document_ids):
         optional={row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         with Reader(database) as reader:
             reader.store.conn.execute("BEGIN")
+            deleted = set()
             for document_id in set(document_ids):
                 doc = reader.store.read(document_id)
+                if ((doc and doc['lifecycle'] == 'deleted') or (not doc and reader.store.conn.execute(
+                        'SELECT 1 FROM deletions WHERE document_id=?', (document_id,)).fetchone())):
+                    deleted.add(document_id)
                 old = conn.execute("SELECT stamp FROM documents WHERE id=?", (document_id,)).fetchone()
                 if doc and doc["lifecycle"] != "deleted" and old and old[0] == content_stamp(doc):
                     continue
@@ -144,6 +177,7 @@ def refresh_index(database, index, document_ids):
                     conn.execute("INSERT INTO documents VALUES (?,?,?)", (doc["id"], doc["kind"], content_stamp(doc)))
                     conn.execute("INSERT INTO terms VALUES (?,?,?)",
                                  (doc["id"], " ".join(tokens(doc["title"])), " ".join(tokens(doc["body_md"]))))
+            remember_deleted(conn, deleted)
         conn.commit()
     finally:
         conn.close()
@@ -155,11 +189,7 @@ class Search:
         try:
             self.conn = sqlite3.connect(Path(index).resolve().as_uri() + "?mode=ro", uri=True)
             self.conn.row_factory = sqlite3.Row
-            if (self.conn.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
-                    or self.conn.execute("PRAGMA user_version").fetchone()[0] != 1):
-                raise ValueError("Not a supported Serein search index")
-            if not self.conn.execute("SELECT 1 FROM settings WHERE key='build_counts'").fetchone():
-                raise ValueError("Search index build did not complete")
+            check_index(self.conn)
             tables={row[0] for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.has_passages = 'passages' in tables
             self.has_entities = 'entity_observations' in tables
