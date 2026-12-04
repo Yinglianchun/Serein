@@ -407,6 +407,119 @@ def test_resume_can_include_a_bounded_number_of_recent_originals(settings):
     assert len([item for item in pending['items'] if item['kind']=='raw'])==5
 
 
+def test_resume_import_boundary_migration_release_and_recent_originals(settings):
+    from serein.imports import stage, advance_import, initialize_imports
+    from serein.extensions.pipeline_progress import counts
+
+    save_settings(settings.database, {'features': {'resume': True}, 'resume': {'mcp_enabled': True}})
+    upload = stage(settings.database, json.dumps({'id': 'history', 'messages': [
+        {'id': str(i), 'role': role, 'content': f'Archived original {i}',
+         'timestamp': 1700000000 + i} for i, role in enumerate(('user', 'assistant'))
+    ]}), 'synthetic-history.json', 'conversation', False)
+    assert advance_import(settings, upload['id'])['inserted'] == 2
+    # Recreate legacy per-message archive markers, then use the real migration.
+    with Store(settings.database) as store:
+        ids = [row[0] for row in store.conn.execute('SELECT id FROM raw_events ORDER BY id')]
+        store.conn.execute('DELETE FROM pipeline_import_boundaries WHERE upload_id=?', (upload['id'],))
+        store.conn.executemany('INSERT INTO raw_processing VALUES (?,?,?)',
+            [(raw_id, 'file-import:' + upload['id'], 'archived_only') for raw_id in ids])
+    initialize_imports(settings.database)
+    with Store(settings.database, read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0] == 0
+        assert counts(store)['pending_unprocessed'] == 0
+        originals = [tuple(row) for row in store.conn.execute('SELECT * FROM raw_events ORDER BY id')]
+    client = TestClient(create_app(settings, token='test', live=True), headers={'Authorization': 'Bearer test'})
+    response = client.post('/v1/extensions/resume', json={})
+    assert response.status_code == 200, response.text
+    assert response.json()['total_pending_originals'] == 0
+    assert response.json()['items'] == []
+    server = create_server(Application(settings))
+    result = asyncio.run(server.call_tool('resume', {}))
+    blocks = result[0] if isinstance(result, tuple) else result
+    assert 'total_items: 0' in blocks[0].text
+    recent = client.post('/v1/extensions/resume', json={'selection': {'recent_originals': True}}).json()
+    assert recent['total_recent_originals'] == 2 and recent['total_pending_originals'] == 0
+    assert recent['raw_message_ids'] == ids
+    assert [item['body_md'] for item in recent['items']] == ['Archived original 0', 'Archived original 1']
+    released = client.post('/v1/imports/' + upload['id'] + '/include-in-events', json={})
+    assert released.status_code == 200 and released.json()['released'] is True
+    pending = client.post('/v1/extensions/resume', json={}).json()
+    assert pending['total_pending_originals'] == 2 and pending['raw_message_ids'] == ids
+    result = asyncio.run(server.call_tool('resume', {}))
+    blocks = result[0] if isinstance(result, tuple) else result
+    assert 'total_items: 2' in blocks[0].text
+    assert all(f'Archived original {i}' in blocks[0].text for i in range(2))
+    assert client.post('/v1/extensions/resume', json={'source_session_id': 'missing'}).json()['items'] == []
+    with Store(settings.database, read_only=True) as store:
+        assert counts(store)['pending_unprocessed'] == 2
+        assert [tuple(row) for row in store.conn.execute('SELECT * FROM raw_events ORDER BY id')] == originals
+
+
+def test_resume_large_archive_does_not_consume_pending_limit(settings):
+    from serein.imports import stage, advance_import
+    from serein.extensions.handoff import MAX_ITEMS
+
+    assert MAX_ITEMS == 500
+    save_settings(settings.database, {'features': {'resume': True}})
+    upload = stage(settings.database, json.dumps({'id': 'history', 'messages': [
+        {'id': str(i), 'role': 'user' if i % 2 == 0 else 'assistant',
+         'content': f'Archive only {i}', 'timestamp': 1700000000 + i}
+        for i in range(MAX_ITEMS + 1)
+    ]}), 'synthetic-large-history.json', 'conversation', False)
+    result = advance_import(settings, upload['id'], batch_size=250)
+    while result['status'] != 'completed':
+        result = advance_import(settings, upload['id'], batch_size=250)
+    raw_archive(settings).ingest([{'source_event_id': 'live', 'session_id': 'live',
+        'role': 'user', 'text': 'Actually pending'}], source='synthetic')
+    client = TestClient(create_app(settings, token='test', live=True), headers={'Authorization': 'Bearer test'})
+    response = client.post('/v1/extensions/resume', json={})
+    assert response.status_code == 200, response.text
+    page = response.json()
+    assert page['total_items'] == page['total_pending_originals'] == 1
+    assert [item['body_md'] for item in page['items']] == ['Actually pending']
+    assert not page['has_more']
+    assert client.post('/v1/imports/' + upload['id'] + '/include-in-events', json={}).status_code == 200
+    response = client.post('/v1/extensions/resume', json={})
+    assert response.status_code == 413 and 'Nothing was truncated' in response.json()['detail']
+
+
+@pytest.mark.parametrize('has_processing', [False, True])
+@pytest.mark.parametrize('has_boundaries', [False, True])
+def test_resume_pending_preserves_optional_tables_and_processing_markers(settings, has_processing, has_boundaries):
+    from serein.imports import initialize_imports
+
+    save_settings(settings.database, {'features': {'resume': True}})
+    initialize_imports(settings.database)
+    entries = [{'source_event_id': str(i), 'session_id': 'ordinary', 'role': 'user',
+                'text': f'Original {i}', 'metadata': metadata} for i, metadata in enumerate([
+        {}, {'import_upload_id': 'no-boundary'}, {'import_upload_id': 'held'},
+        {'import_upload_id': 'released'}, {}, {}, {}])]
+    raw_archive(settings).ingest(entries, source='synthetic')
+    with Store(settings.database) as store:
+        ids = [row[0] for row in store.conn.execute('SELECT id FROM raw_events ORDER BY id')]
+        if has_processing:
+            store.conn.executemany('INSERT INTO raw_processing VALUES (?,?,?)',
+                [(raw_id, 'synthetic-operation', outcome) for raw_id, outcome in
+                 zip(ids[-3:], ('settled', 'skipped', 'archived_only'))])
+        else:
+            store.conn.execute('DROP TABLE raw_processing')
+        if has_boundaries:
+            store.conn.executemany('INSERT INTO pipeline_import_boundaries(upload_id,released) VALUES (?,?)',
+                [('held', 0), ('released', 1), ('unrelated', 0)])
+        else:
+            store.conn.execute('DROP TABLE pipeline_import_boundaries')
+    resume = Application(settings).contributions.tools['resume']
+    page = resume(source_session_id='ordinary')
+    expected = [raw_id for i, raw_id in enumerate(ids)
+                if not (has_boundaries and i == 2) and not (has_processing and i >= 4)]
+    assert page['raw_message_ids'] == expected
+    assert page['total_pending_originals'] == page['total_items'] == len(expected)
+    assert all(item['section'] == 'pending_original' for item in page['items'])
+    recent = resume(selection={'recent_originals': True})
+    assert recent['raw_message_ids'] == ids
+    assert recent['total_recent_originals'] == len(ids) and recent['total_pending_originals'] == 0
+
+
 @pytest.mark.parametrize('command,mcp', [(False, False), (True, False), (False, True), (True, True)])
 def test_resume_entry_switches_are_independent_and_hot_reload(settings, command, mcp):
     server = create_server(Application(settings))
