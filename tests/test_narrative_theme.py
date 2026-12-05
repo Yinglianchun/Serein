@@ -1,4 +1,6 @@
 from uuid import uuid4
+from copy import deepcopy
+from dataclasses import replace
 
 import asyncio
 import json
@@ -11,6 +13,7 @@ from serein.api.narratives import endpoints
 from serein.compat.narratives import narrative_transaction
 from serein.compat.narrative_theme import material_rows, source_receipt
 from serein.deployment import save_settings
+from serein.model_runtime import request_for
 
 
 def configure_scout(settings):
@@ -184,3 +187,126 @@ def test_discovery_caps_material_input_and_selection(live, monkeypatch):
     result = response.json()
     assert len(result['title']) == 16 and len(result['sources']) == 10
     assert client.get('/api/narrative-rolls').json()['items'] == []
+
+
+@pytest.mark.parametrize('protocol,base_url,name,omit_sampling', [
+    ('anthropic', 'https://api.anthropic.com/v1', 'claude-haiku-5-5', True),
+    ('anthropic', 'https://API.ANTHROPIC.COM/v1', 'claude-haiku-5-5', True),
+    ('anthropic', 'https://api.anthropic.com/v1', 'claude-haiku-4-5-20251001', False),
+    ('anthropic', 'https://api.anthropic.com/v1', 'claude-haiku-4-5', False),
+    ('anthropic', 'https://api.anthropic.com/v1', 'claude-sonnet-4-6', False),
+    ('anthropic', 'https://api.anthropic.com/v1', 'claude-haiku-5-50', False),
+    ('anthropic', 'https://api.anthropic.com/v1', 'claude-haiku-5-5-custom', False),
+    ('anthropic', 'https://model.example.invalid/v1', 'claude-haiku-5-5', False),
+    ('anthropic', 'https://api.anthropic.com.example.invalid/v1', 'claude-haiku-5-5', False),
+    ('anthropic', 'https://model.example.invalid/api.anthropic.com/v1', 'claude-haiku-5-5', False),
+    ('openai', 'https://api.anthropic.com/v1', 'claude-haiku-5-5', False),
+    ('openai', 'https://model.example.invalid/v1', 'gpt-synthetic', False),
+])
+def test_sampling_compatibility_is_limited_to_official_haiku_55(protocol, base_url, name, omit_sampling):
+    model = {'protocol': protocol, 'base_url': base_url, 'model': name, 'api_key': 'synthetic'}
+    payload = {'temperature': 0, 'top_p': 0.8, 'top_k': 40, 'stream': False,
+        'max_tokens': 2048, 'stop': ['END'], 'messages': [
+            {'role': 'system', 'content': 'Synthetic rules'}, {'role': 'user', 'content': 'Synthetic input'}]}
+    before = deepcopy((model, payload))
+    url, headers, body = request_for(model, payload)
+    assert (model, payload) == before
+    assert body['model'] == name and body['max_tokens'] == 2048 and body['stream'] is False
+    if omit_sampling:
+        assert not {'temperature', 'top_p', 'top_k'}.intersection(body)
+    else:
+        assert body['temperature'] == 0 and body['top_p'] == 0.8
+        # The existing Anthropic adapter never forwarded top_k.
+        if protocol == 'openai':
+            assert body['top_k'] == 40
+        else:
+            assert 'top_k' not in body
+    if protocol == 'anthropic':
+        assert url == base_url + '/messages'
+        assert body['stop_sequences'] == ['END'] and body['system'] == 'Synthetic rules'
+        assert headers == {'x-api-key': 'synthetic', 'anthropic-version': '2023-06-01'}
+    else:
+        assert url == base_url + '/chat/completions' and body['stop'] == ['END']
+
+
+def configure_haiku_55(settings, *, nightly=False):
+    save_settings(settings.database, {'models': [{'id': 'scout', 'model': 'claude-haiku-5-5',
+        'base_url': 'https://api.anthropic.com/v1', 'api_key': 'synthetic', 'protocol': 'anthropic'}],
+        'assignments': {'narrative_scout': 'scout'},
+        'features': {'narrative_nightly_organize': nightly}})
+
+
+def mock_anthropic_transport(monkeypatch, respond):
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: real_client(
+        **kwargs, transport=httpx.MockTransport(respond)))
+
+
+def anthropic_json(value):
+    return {'id': 'synthetic-message', 'type': 'message', 'role': 'assistant',
+        'content': [{'type': 'text', 'text': json.dumps(value, ensure_ascii=False)}], 'stop_reason': 'end_turn'}
+
+
+@pytest.mark.parametrize('reject_request', [False, True])
+def test_theme_discovery_haiku_55_transport_and_error_policy(live, monkeypatch, reject_request):
+    settings, client = live
+    seed(client, settings)
+    configure_haiku_55(settings)
+    calls = []
+    def respond(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        assert request.url == 'https://api.anthropic.com/v1/messages'
+        assert request.headers['x-api-key'] == 'synthetic'
+        assert body['model'] == 'claude-haiku-5-5' and body['max_tokens'] == 1024
+        assert body['stream'] is False
+        if reject_request or {'temperature', 'top_p', 'top_k'}.intersection(body):
+            return httpx.Response(400, json={'error': {'message': 'synthetic-private-provider-detail'}})
+        payload = json.loads(body['messages'][-1]['content'])
+        if 'candidates' not in payload:
+            result = {'terms': ['雨声']}
+        else:
+            assert payload['candidates']
+            result = {'title': '雨声', 'outline': 'Synthetic selection',
+                'sources': [{'key': row['key'], 'reason': 'Synthetic support'} for row in payload['candidates']]}
+        return httpx.Response(200, json=anthropic_json(result))
+    mock_anthropic_transport(monkeypatch, respond)
+    before = client.get('/api/narrative-rolls').json()
+    response = client.post('/api/narrative-rolls/discover-theme', json={'theme': '雨声'})
+    if reject_request:
+        assert response.status_code == 502 and len(calls) == 1
+        assert 'synthetic-private-provider-detail' not in response.text
+    else:
+        assert response.status_code == 200, response.text
+        assert len(calls) == 2 and response.json()['sources']
+    assert all(not {'temperature', 'top_p', 'top_k'}.intersection(body) for body in calls)
+    assert client.get('/api/narrative-rolls').json() == before
+
+
+def test_nightly_scout_haiku_55_uses_shared_transport(live, tmp_path, monkeypatch):
+    from serein.compat.scout import Scout
+    from serein.core.store import Store
+    settings, _ = live
+    with Store(settings.database) as store:
+        for key in ('first', 'second'):
+            store.create(key, 'scene', key, 'Orion project gained a new chapter.', metadata={'object_kind': 'scene'})
+    configure_haiku_55(settings, nightly=True)
+    config = tmp_path / 'scout.yaml'
+    config.write_text('narrative_rolls:\n  new_roll_scout_enabled: true\n  hybrid_candidates_enabled: false\n', encoding='utf-8')
+    settings = replace(settings, background={'germany_config_file': str(config)})
+    monkeypatch.setattr(Scout, 'role_rules', lambda self: 'Synthetic scout rules')
+    calls = []
+    def respond(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        assert request.url == 'https://api.anthropic.com/v1/messages'
+        assert body['model'] == 'claude-haiku-5-5' and body['max_tokens'] == 1024
+        assert body['stream'] is False
+        if {'temperature', 'top_p', 'top_k'}.intersection(body):
+            return httpx.Response(400, json={'error': {'message': 'Unsupported sampling option'}})
+        return httpx.Response(200, json=anthropic_json({'candidates': []}))
+    mock_anthropic_transport(monkeypatch, respond)
+    result = asyncio.run(Scout(settings)._scan_narrative_revision_inbox())
+    assert result['external_scout_status'] == 'ok' and len(calls) == 1
+    assert result['existing_arcs_updated'] == result['new_collecting_arcs_created'] == 0
+    assert not {'temperature', 'top_p', 'top_k'}.intersection(calls[0])

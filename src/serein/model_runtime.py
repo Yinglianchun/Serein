@@ -103,6 +103,12 @@ def request_for(model, payload, *, window_id='', go_session_id=None, responses=F
         if isinstance(payload.get('thinking'), dict):
             payload['_serein_anthropic_thinking'] = payload['thinking']
         converted = adapter._anthropic_payload_for_upstream(payload, {'upstream': model, 'upstream_model': model['model']})
+        # Official Haiku 5.5 rejects sampling controls. Keep legacy models and
+        # proxy capabilities unchanged instead of guessing from model prefixes.
+        if ((urlsplit(str(model.get('base_url') or '')).hostname or '').lower() == 'api.anthropic.com'
+                and model['model'] == 'claude-haiku-5-5'):
+            for field in ('temperature', 'top_p', 'top_k'):
+                converted.pop(field, None)
         if isinstance(payload.get('reasoning'), dict) and (
                 'deepseek' in str(model.get('base_url') or '').lower()
                 or 'deepseek' in str(model.get('model') or '').lower()):
