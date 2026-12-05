@@ -13,6 +13,7 @@ from serein.compat.raw_archive import raw_archive
 from serein.core.store import Store, encode, Conflict
 from serein.deployment import save_settings, read_settings
 from serein.extensions import pipeline as p, pipeline_recovery as recovery
+from serein.extensions import pipeline_pending as pending, pipeline_groups as groups
 
 
 def short_output(role, request):
@@ -23,6 +24,275 @@ def short_output(role, request):
 
 async def short_runner(role, request):
     return short_output(role, request)
+
+
+def isolated_failed(settings,*,units=2,both=False):
+    seed(settings,count=units+1,size=1500,session='isolated-recovery')
+    boundary=units*2
+    async def run(role,request):
+        output=short_output(role,request)
+        if role=='track_router':
+            template=output['track_updates'][0]
+            output['track_updates']=[{**template,'track_ref':'new:'+str(i),'subject':'Independent '+str(i)} for i in (1,2)]
+            for row in output['message_assignments']:
+                row['primary_track_ref']='new:1' if row['source_message_id']<=boundary else 'new:2'
+        if role=='event_writer' and (both or min(m['id'] for m in request['messages'])<=boundary):output.pop('title')
+        return output
+    for _ in range(3):result=asyncio.run(p.advance(settings.database,include_recent=True,runner=run))
+    assert result['status']=='retained'
+    with Store(settings.database,read_only=True) as store:
+        items=pending.entries(store.conn)
+        item=next(i for i in items if i['source_ids'][0]==1)
+        parent=store.conn.execute("SELECT id FROM pipeline_batches WHERE json_extract(input_json,'$.isolated_groups') IS NOT NULL").fetchone()[0]
+        saved=[dict(r) for r in store.conn.execute('SELECT * FROM fact_events ORDER BY item_id')]
+    return parent,item,saved
+
+
+def finish_recovery(settings):
+    calls=[]
+    async def run(role,request):
+        calls.append((role,request['batch_id']))
+        return short_output(role,request)
+    for _ in range(12):
+        result=asyncio.run(p.advance(settings.database,include_recent=True,runner=run))
+        if result['status']=='current':return calls
+        assert result['status']=='processed',result
+    pytest.fail('Recovery did not reach a terminal queue')
+
+
+@pytest.mark.parametrize('action,upgrade',[
+    ('replan',False),('replan',True),('rebuild',True),('rebatch',False),('rebatch',True),
+    ('parent_rebuild',True),('parent_rebatch',False),('skip',False),('parent_skip',False),
+])
+def test_isolated_recovery_preserves_committed_sibling_and_source_ownership(settings,monkeypatch,action,upgrade):
+    parent,item,saved=isolated_failed(settings)
+    if upgrade:
+        monkeypatch.setattr(p,'runtime_revision',lambda:'synthetic-runtime-upgrade')
+        p.initialize(settings.database)
+    target=parent if action.startswith('parent_') else item['batch_id']
+    client=TestClient(create_app(settings,token='synthetic',live=True),headers={'Authorization':'Bearer synthetic'})
+    with Store(settings.database,read_only=True) as store:
+        before=[tuple(r) for r in store.conn.execute('SELECT id,status,input_json,result_json FROM pipeline_batches ORDER BY rowid')]
+        ledger=[tuple(r) for r in store.conn.execute('SELECT * FROM pipeline_job_failures')]
+    preview=client.post('/v1/pipeline/recovery-preview',json={'batch_id':target,'max_input_chars':2000})
+    assert preview.status_code==200,preview.text
+    assert preview.json()['originals']==4 and preview.json()['batches']==2
+    with Store(settings.database,read_only=True) as store:
+        assert before==[tuple(r) for r in store.conn.execute('SELECT id,status,input_json,result_json FROM pipeline_batches ORDER BY rowid')]
+    kind=action.removeprefix('parent_')
+    if kind=='replan':
+        path='/v1/pipeline/resume-pending';body={'pending_id':item['id'],'replan':True};expected='resumed'
+    elif kind=='rebuild':
+        path='/v1/pipeline/rebuild';body={'batch_id':target,'confirm':'REBUILD_PIPELINE_BATCH'};expected='rebuilt'
+    elif kind=='rebatch':
+        path='/v1/pipeline/rebatch';body={'batch_id':target,'confirm':'REBATCH_PIPELINE_BATCH','max_input_chars':2000};expected='rebatched'
+    else:
+        path='/v1/pipeline/skip-batch';body={'batch_id':target,'confirm':'SKIP_PIPELINE_BATCH'};expected='skipped_batch'
+    response=client.post(path,json=body)
+    assert response.status_code==200,response.text
+    assert response.json()['status']==expected,response.text
+    with Store(settings.database,read_only=True) as store:
+        batch_count=store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]
+        assert store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(parent,)).fetchone()[0]=='superseded_repair'
+        assert ledger==[tuple(r) for r in store.conn.execute('SELECT * FROM pipeline_job_failures')]
+    assert client.post(path,json=body).status_code==400
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]==batch_count
+    calls=finish_recovery(settings)
+    assert not any(batch==item['batch_id'] for _,batch in calls)
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==6
+        assert [dict(store.conn.execute('SELECT * FROM fact_events WHERE item_id=?',(old['item_id'],)).fetchone()) for old in saved]==saved
+        assert store.conn.execute("SELECT count(*) FROM fact_events WHERE status='active'").fetchone()[0]==(1 if kind=='skip' else 2)
+        assert store.conn.execute('SELECT count(DISTINCT origin_id)=count(*) FROM fact_events').fetchone()[0]
+
+
+def test_isolated_recovery_detachment_and_replacement_rollback_together(settings,monkeypatch):
+    parent,item,saved=isolated_failed(settings)
+    with Store(settings.database,read_only=True) as store:
+        before=[tuple(r) for r in store.conn.execute('SELECT id,status,input_json,result_json FROM pipeline_batches ORDER BY rowid')]
+    real=groups.detach_for_recovery
+    def interrupt(*args):
+        real(*args)
+        raise OSError('Synthetic interruption after queue detachment')
+    monkeypatch.setattr(groups,'detach_for_recovery',interrupt)
+    with pytest.raises(OSError):pending.resume(settings.database,item['id'],replan=True)
+    with Store(settings.database,read_only=True) as store:
+        assert before==[tuple(r) for r in store.conn.execute('SELECT id,status,input_json,result_json FROM pipeline_batches ORDER BY rowid')]
+        assert store.conn.execute('SELECT status FROM pipeline_pending_materials WHERE id=?',(item['id'],)).fetchone()[0]=='open'
+    monkeypatch.setattr(groups,'detach_for_recovery',real)
+    pending.resume(settings.database,item['id'],replan=True)
+    finish_recovery(settings)
+
+
+def test_isolated_child_recovery_cannot_overtake_an_earlier_retained_group(settings):
+    parent,item,_=isolated_failed(settings,both=True)
+    with Store(settings.database,read_only=True) as store:
+        later=next(i for i in pending.entries(store.conn) if i['source_ids'][0]>1)
+    with pytest.raises(Conflict):pending.resume(settings.database,later['id'],replan=True)
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(parent,)).fetchone()[0]=='paused_failure'
+    pending.resume(settings.database,item['id'],replan=True)
+    with pytest.raises(Conflict):recovery.recovery_preview(settings.database,later['batch_id'])
+
+
+@pytest.mark.parametrize('both',[False,True])
+def test_isolated_parent_explicit_retry_is_atomic_and_reuses_successful_work(settings,both):
+    parent,item,saved=isolated_failed(settings,both=both)
+    with Store(settings.database,read_only=True) as store:
+        accepted=[tuple(r) for r in store.conn.execute('SELECT id,output_json FROM pipeline_jobs WHERE output_json IS NOT NULL ORDER BY id')]
+    assert p.retry_batch(settings.database,parent)['status']=='resumed'
+    with pytest.raises(Conflict):p.retry_batch(settings.database,parent)
+    calls=finish_recovery(settings)
+    assert all(role=='event_writer' for role,_ in calls)
+    assert len(calls)==(2 if both else 1)
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==6
+        assert all(tuple(store.conn.execute('SELECT id,output_json FROM pipeline_jobs WHERE id=?',(r[0],)).fetchone())==r for r in accepted)
+        assert [dict(store.conn.execute('SELECT * FROM fact_events WHERE item_id=?',(old['item_id'],)).fetchone()) for old in saved]==saved
+
+
+def test_isolated_parent_retry_rolls_back_all_children_on_interruption(settings,monkeypatch):
+    parent,item,_=isolated_failed(settings,both=True)
+    with Store(settings.database,read_only=True) as store:
+        before=[tuple(r) for r in store.conn.execute('SELECT id,status,result_json FROM pipeline_batches ORDER BY rowid')]
+        attempts=store.conn.execute('SELECT count(*) FROM pipeline_attempts').fetchone()[0]
+        ledger=[tuple(r) for r in store.conn.execute('SELECT * FROM pipeline_job_failures ORDER BY job_id')]
+    real=groups.now;number=0
+    def interrupt():
+        nonlocal number
+        number+=1
+        if number==3:raise OSError('Synthetic interruption during multi-group retry')
+        return real()
+    monkeypatch.setattr(groups,'now',interrupt)
+    with pytest.raises(OSError):p.retry_batch(settings.database,parent)
+    with Store(settings.database,read_only=True) as store:
+        assert before==[tuple(r) for r in store.conn.execute('SELECT id,status,result_json FROM pipeline_batches ORDER BY rowid')]
+        assert attempts==store.conn.execute('SELECT count(*) FROM pipeline_attempts').fetchone()[0]
+        assert ledger==[tuple(r) for r in store.conn.execute('SELECT * FROM pipeline_job_failures ORDER BY job_id')]
+
+
+def test_isolated_rebatch_replays_a_committed_chunk_after_process_cancellation(settings,monkeypatch):
+    parent,item,saved=isolated_failed(settings)
+    replacements=asyncio.run(recovery.recover_batch(settings.database,item['batch_id'],'rebatch','REBATCH_PIPELINE_BATCH',2000))
+    real=p.settle;interrupted=False
+    def interrupt(*args,**kwargs):
+        nonlocal interrupted
+        result=real(*args,**kwargs)
+        if not interrupted:
+            interrupted=True
+            raise asyncio.CancelledError('Synthetic process cancellation after commit')
+        return result
+    monkeypatch.setattr(p,'settle',interrupt)
+    with pytest.raises(asyncio.CancelledError):asyncio.run(p.advance(settings.database,include_recent=True,runner=short_runner))
+    finish_recovery(settings)
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==6
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0]==3
+        assert store.conn.execute('SELECT count(DISTINCT origin_id)=count(*) FROM fact_events').fetchone()[0]
+        assert [dict(store.conn.execute('SELECT * FROM fact_events WHERE item_id=?',(old['item_id'],)).fetchone()) for old in saved]==saved
+
+
+def test_first_batch_eligibility_rejects_tracks_that_split_a_reply_envelope(settings,monkeypatch):
+    seed(settings,count=2,size=50,session='split-envelope')
+    real=groups.freeze;observed=[]
+    def freeze(database,batch,data):
+        observed.append(real(database,batch,data))
+        raise asyncio.CancelledError()
+    monkeypatch.setattr(groups,'freeze',freeze)
+    async def route(role,request):
+        assert role=='track_router'
+        output=output_for(role,request);template=output['track_updates'][0]
+        output['track_updates']=[{**template,'track_ref':'new:'+str(i)} for i in (1,2)]
+        for row in output['message_assignments']:row['primary_track_ref']='new:1' if row['source_message_id']%2 else 'new:2'
+        return output
+    with pytest.raises(asyncio.CancelledError):asyncio.run(p.advance(settings.database,include_recent=True,runner=route))
+    assert observed==[False]
+
+
+@pytest.mark.parametrize('action',['replan','rebuild','rebatch'])
+def test_isolated_recovery_keeps_later_same_chat_routing_history_usable(settings,monkeypatch,action):
+    parent,item,_=isolated_failed(settings)
+    if action=='replan':pending.resume(settings.database,item['id'],replan=True)
+    elif action=='rebatch':asyncio.run(recovery.recover_batch(settings.database,item['batch_id'],'rebatch','REBATCH_PIPELINE_BATCH',2000))
+    else:
+        monkeypatch.setattr(p,'runtime_revision',lambda:'synthetic-upgraded-runtime')
+        p.initialize(settings.database)
+        asyncio.run(recovery.rebuild(settings.database,item['batch_id'],'REBUILD_PIPELINE_BATCH'))
+    finish_recovery(settings)
+    seed(settings,start=6,count=1,size=100,session='isolated-recovery')
+    finish_recovery(settings)
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==8
+
+
+@pytest.mark.parametrize('upgrade',[False,True])
+def test_completed_isolation_parent_keeps_deferred_child_replanning_legal(settings,monkeypatch,upgrade):
+    seed(settings,count=2,size=100,session='terminal-isolation')
+    async def run(role,request):
+        out=short_output(role,request)
+        if role=='track_router':
+            template=out['track_updates'][0]
+            out['track_updates']=[{**template,'track_ref':'new:'+str(i)} for i in (1,2)]
+            for row in out['message_assignments']:row['primary_track_ref']='new:1' if row['source_message_id']<=2 else 'new:2'
+        if role=='event_writer' and min(m['id'] for m in request['messages'])==1:
+            return {'evidence_sufficient':False,'self_review':{}}
+        return out
+    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=run))
+    assert result['status']=='processed' and result['events']==1 and result['pending']==2
+    with Store(settings.database,read_only=True) as store:
+        item=pending.entries(store.conn)[0]
+        receipt=json.loads(store.conn.execute('SELECT result_json FROM pipeline_batches WHERE id=?',(item['batch_id'],)).fetchone()[0])['isolation_receipt']
+        saved=[dict(r) for r in store.conn.execute('SELECT * FROM fact_events')]
+    if upgrade:monkeypatch.setattr(p,'runtime_revision',lambda:'synthetic-terminal-upgrade')
+    pending.resume(settings.database,item['id'],replan=True)
+    finish_recovery(settings)
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==4
+        assert [dict(store.conn.execute('SELECT * FROM fact_events WHERE item_id=?',(old['item_id'],)).fetchone()) for old in saved]==saved
+        assert json.loads(store.conn.execute('SELECT result_json FROM pipeline_batches WHERE id=?',(item['batch_id'],)).fetchone()[0])['isolation_receipt']==receipt
+
+
+@pytest.mark.parametrize('action',['rebuild','skip'])
+def test_parent_recovery_rolls_back_manifest_children_routes_and_sources_on_db_failure(settings,monkeypatch,action):
+    parent,item,saved=isolated_failed(settings)
+    monkeypatch.setattr(p,'runtime_revision',lambda:'synthetic-atomic-upgrade')
+    p.initialize(settings.database)
+    tables=('pipeline_batches','pipeline_pending_materials','pipeline_routes','pipeline_route_provenance','raw_processing','pipeline_job_failures')
+    def snapshot():
+        with Store(settings.database,read_only=True) as store:
+            return {table:[tuple(r) for r in store.conn.execute('SELECT * FROM '+table+' ORDER BY rowid')] for table in tables}
+    before=snapshot();real=recovery.now;number=0
+    def fail():
+        nonlocal number
+        number+=1
+        if number==(2 if action=='rebuild' else 3):raise OSError('Synthetic interrupted parent recovery transaction')
+        return real()
+    monkeypatch.setattr(recovery,'now',fail)
+    with pytest.raises(OSError):recovery._rebuild(settings.database,parent,recovery_action='skip' if action=='skip' else None)
+    assert snapshot()==before
+    monkeypatch.setattr(recovery,'now',real)
+    recovery._rebuild(settings.database,parent,recovery_action='skip' if action=='skip' else None)
+    finish_recovery(settings)
+
+
+def test_committed_recovery_survives_cancelled_response_and_duplicate_request(settings,monkeypatch):
+    parent,item,saved=isolated_failed(settings)
+    real=recovery._rebuild
+    def cancel(*args,**kwargs):
+        result=real(*args,**kwargs)
+        raise asyncio.CancelledError('Synthetic lost response after replacement commit')
+    monkeypatch.setattr(recovery,'_rebuild',cancel)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(recovery.recover_batch(settings.database,item['batch_id'],'rebatch','REBATCH_PIPELINE_BATCH',2000))
+    monkeypatch.setattr(recovery,'_rebuild',real)
+    with Store(settings.database,read_only=True) as store:count=store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]
+    with pytest.raises(Conflict):asyncio.run(recovery.recover_batch(settings.database,item['batch_id'],'rebatch','REBATCH_PIPELINE_BATCH',2000))
+    with Store(settings.database,read_only=True) as store:assert count==store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]
+    finish_recovery(settings)
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==6
+        assert [dict(store.conn.execute('SELECT * FROM fact_events WHERE item_id=?',(old['item_id'],)).fetchone()) for old in saved]==saved
 
 
 def seed(settings, start=0, count=4, size=2000, session='failed', tail=False):

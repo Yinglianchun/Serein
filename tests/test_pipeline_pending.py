@@ -1,6 +1,8 @@
 """Synthetic fixtures for retained work, explicit adoption and atomic closure."""
 import asyncio
 import json
+import sqlite3
+from copy import deepcopy
 
 import pytest
 
@@ -13,6 +15,258 @@ from serein.extensions import pipeline_pending as pending
 
 async def insufficient(role,request):
     return {'evidence_sufficient':False,'self_review':{}} if role=='event_writer' else output_for(role,request)
+
+
+def isolation_inputs(settings):
+    ingest(settings,1);ingest(settings,2)
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE raw_events SET created_at='2025-01-01T00:02:00Z' WHERE id=3")
+        store.conn.execute("UPDATE raw_events SET created_at='2025-01-01T00:03:00Z' WHERE id=4")
+
+
+def isolation_output(role,request):
+    output=output_for(role,request)
+    if role=='track_router':
+        template=output['track_updates'][0]
+        output['track_updates']=[{**template,'track_ref':'new:'+str(i),'subject':'Synthetic '+str(i)} for i in (1,2)]
+        for row in output['message_assignments']:
+            row['primary_track_ref']='new:1' if row['source_message_id']<=2 else 'new:2'
+    return output
+
+
+@pytest.mark.parametrize('after_commit,error_type', [
+    (False,sqlite3.OperationalError),(True,sqlite3.OperationalError),
+    (False,asyncio.CancelledError),(True,asyncio.CancelledError),
+])
+def test_isolated_transaction_interruption_replays_without_duplicate_writes(settings,monkeypatch,after_commit,error_type):
+    isolation_inputs(settings)
+    calls=[]
+    async def run(role,request):
+        calls.append((role,tuple(m['id'] for m in request.get('component',{}).get('messages',[]))))
+        return isolation_output(role,request)
+    real_settle=p.settle
+    interrupted=False
+    def interrupt(*args,**kwargs):
+        nonlocal interrupted
+        if interrupted:return real_settle(*args,**kwargs)
+        interrupted=True
+        if after_commit:real_settle(*args,**kwargs)
+        raise error_type('Synthetic interruption')
+    monkeypatch.setattr(p,'settle',interrupt)
+    with pytest.raises(error_type):
+        asyncio.run(p.advance(settings.database,include_recent=True,runner=run))
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0]==int(after_commit)
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==2*int(after_commit)
+    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=run))
+    assert result['events']==2 and result['pending']==0
+    assert len(calls)==5  # Router + exactly two Curators and two Writers.
+    before=list(calls)
+    asyncio.run(p.advance(settings.database,include_recent=True,runner=run))
+    assert calls==before
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0]==2
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==4
+        assert store.conn.execute('SELECT count(*) FROM fact_event_settlement_operations').fetchone()[0]==2
+
+
+@pytest.mark.parametrize('error_type',[ValueError,sqlite3.OperationalError,asyncio.CancelledError])
+def test_isolation_does_not_swallow_config_storage_or_cancellation(settings,error_type):
+    isolation_inputs(settings)
+    calls=[]
+    async def broken(role,request):
+        calls.append(role)
+        if role=='event_curator':raise error_type('Synthetic global error')
+        return isolation_output(role,request)
+    with pytest.raises(error_type):
+        asyncio.run(p.advance(settings.database,include_recent=True,runner=broken))
+    assert calls==['track_router','event_curator']
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0]==0
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==0
+
+
+@pytest.mark.parametrize('dependency',[
+    'shared_sources','shared_tracks','mutable_base','bridge','foreign_context',
+    'transitive_sources','recent_history','prior_tracks','round_gate','parked','images',
+])
+def test_uncertain_isolation_dependencies_use_original_batch_path(settings,monkeypatch,dependency):
+    from serein.extensions import pipeline_groups as groups
+    isolation_inputs(settings)
+    captured={}
+    real_freeze=groups.freeze
+    def capture(database,batch,data):
+        captured.update(batch=deepcopy(batch),data=deepcopy(data))
+        raise asyncio.CancelledError()
+    monkeypatch.setattr(groups,'freeze',capture)
+    async def run(role,request):return isolation_output(role,request)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(p.advance(settings.database,include_recent=True,runner=run))
+    data=captured['data'];a,b=data['components']
+    if dependency=='shared_sources':b['messages'].append(a['messages'][0])
+    elif dependency=='shared_tracks':b['track_ids']=a['track_ids']
+    elif dependency=='mutable_base':a['base_event_candidates']=[{'event_id':'synthetic-mutable'}]
+    elif dependency=='bridge':a['context_edges']=[{'relation':'bridge'}]
+    elif dependency=='foreign_context':a['context_messages'].append(b['messages'][0])
+    elif dependency=='transitive_sources':
+        c=deepcopy(b);c['track_ids']=['synthetic-third'];c['messages']=[a['messages'][0],b['messages'][0]]
+        data['components'].append(c)
+    elif dependency=='recent_history':data['recent']=[a['messages'][0]]
+    elif dependency=='prior_tracks':data['tracks']=[{'track_id':'synthetic-old'}]
+    elif dependency=='round_gate':data['input_policy']['round_gate_enabled']=True
+    elif dependency=='parked':data['parked']=[a['messages'][0]]
+    elif dependency=='images':a['context_messages'][0]['metadata']['attachments']=[{'mime_type':'image/png'}]
+    assert not real_freeze(settings.database,captured['batch'],data)
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]==1
+
+
+@pytest.mark.parametrize('failed_role', ['event_curator', 'event_writer'])
+@pytest.mark.parametrize('failed_group', [0, 1])
+def test_independent_failure_settles_sibling_and_explicit_resume(settings, failed_role, failed_group):
+    """Only a failed independent frozen group stays reserved, with its budget."""
+    ingest(settings, 1)
+    ingest(settings, 2)
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE raw_events SET created_at='2025-01-01T00:02:00Z' WHERE id=3")
+        store.conn.execute("UPDATE raw_events SET created_at='2025-01-01T00:03:00Z' WHERE id=4")
+    calls = []
+    def routed(request):
+        rows = request['messages']
+        return {'message_assignments': [
+            {'source_message_id': row['id'], 'primary_track_ref': 'new:1' if row['id'] <= 2 else 'new:2',
+             'context_track_refs': [], 'routing_role': 'primary_activity'} for row in rows],
+            'track_updates': [
+                {'track_ref': 'new:' + str(i), 'subject': 'Synthetic project ' + str(i),
+                 'throughline': 'Independent synthetic project ' + str(i),
+                 'event_policy': 'rolling_engineering', 'status': 'active'} for i in (1, 2)]}
+    async def run(role, request, *, fail=True):
+        if role == 'track_router':
+            calls.append((role, -1))
+            return routed(request)
+        group = 0 if min(m['id'] for m in request['component']['messages']) <= 2 else 1
+        calls.append((role, group))
+        output = output_for(role, request)
+        if fail and role == failed_role and group == failed_group:
+            output.pop('events' if role == 'event_curator' else 'title')
+        return output
+    for _ in range(2):
+        early = asyncio.run(p.advance(settings.database, include_recent=True, runner=run))
+        assert early['status'] == 'pending' and early['events'] == 1, early
+    result = asyncio.run(p.advance(settings.database, include_recent=True, runner=run))
+    assert result['status'] == 'retained'
+    assert calls.count((failed_role, failed_group)) == 3
+    before = list(calls)
+    asyncio.run(p.advance(settings.database, include_recent=True, runner=run))
+    assert calls == before  # The exhausted budget survives another execution.
+    with Store(settings.database, read_only=True) as store:
+        batch = store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?', (result['batch_id'],)).fetchone()
+        components = json.loads(batch['input_json'])['components']
+        assert len(components) == 2
+        assert not ({m['id'] for m in components[0]['messages']} & {m['id'] for m in components[1]['messages']})
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0] == 1
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0] == 2
+        retained = pending.entries(store.conn)[0]
+        assert set(json.loads(store.conn.execute('SELECT source_ids_json FROM pipeline_pending_materials').fetchone()[0])) == ({1, 2} if failed_group == 0 else {3, 4})
+        healthy = next(entry['batch_id'] for entry in json.loads(batch['input_json'])['isolated_groups']
+                       if entry['source_ids'] == ([3, 4] if failed_group == 0 else [1, 2]))
+        accepted = {row['role'] for row in store.conn.execute(
+            'SELECT role FROM pipeline_jobs WHERE batch_id=? AND output_json IS NOT NULL', (healthy,))}
+        assert {'event_curator:0', 'event_writer:0:0'} <= accepted
+    from fastapi.testclient import TestClient
+    from serein.api.http import create_app
+    client=TestClient(create_app(settings,token='synthetic',live=True),headers={'Authorization':'Bearer synthetic'})
+    detail=client.get('/v1/pipeline/pending/'+str(retained['id']))
+    assert detail.status_code==200 and detail.json()['jobs']
+    assert client.post('/v1/pipeline/resume-pending',json={'pending_id':retained['id'],'replan':'invalid'}).status_code==400
+    assert client.post('/v1/pipeline/resume-pending',json={'pending_id':retained['id']}).json()['status']=='resumed'
+    async def repaired(role, request):
+        return await run(role, request, fail=False)
+    completed = asyncio.run(p.advance(settings.database, include_recent=True, runner=repaired))
+    assert completed['events'] == 2 and completed['pending'] == 0
+    assert calls.count(('event_curator', 1-failed_group)) == calls.count(('event_writer', 1-failed_group)) == 1
+    with Store(settings.database, read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0] == 2
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0] == 4
+    after = list(calls)
+    asyncio.run(p.advance(settings.database, include_recent=True, runner=repaired))
+    assert calls == after
+
+
+def test_isolated_failure_still_holds_later_material_in_the_same_chat(settings):
+    isolation_inputs(settings)
+    calls=[]
+    async def run(role,request):
+        calls.append(role)
+        out=isolation_output(role,request)
+        if role=='event_curator' and min(m['id'] for m in request['component']['messages'])==1:
+            out.pop('events')
+        return out
+    for _ in range(3):asyncio.run(p.advance(settings.database,include_recent=True,runner=run))
+    ingest(settings,3)
+    before=list(calls)
+    assert asyncio.run(p.advance(settings.database,include_recent=True,runner=run))['status']=='blocked'
+    assert before==calls
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]==3
+        assert not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id IN (5,6)').fetchone()
+
+
+def test_isolated_event_and_source_receipt_rollback_together(settings,monkeypatch):
+    isolation_inputs(settings)
+    real=pending.finish_adoptions
+    broken=True
+    def fail(conn,*args):
+        nonlocal broken
+        real(conn,*args)
+        if broken:
+            broken=False
+            raise sqlite3.OperationalError('Synthetic failure inside the transaction')
+    monkeypatch.setattr(pending,'finish_adoptions',fail)
+    calls=[]
+    async def run(role,request):
+        calls.append(role)
+        return isolation_output(role,request)
+    with pytest.raises(sqlite3.OperationalError):asyncio.run(p.advance(settings.database,include_recent=True,runner=run))
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0]==0
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==0
+        assert store.conn.execute('SELECT count(*) FROM fact_event_settlement_operations').fetchone()[0]==0
+    assert asyncio.run(p.advance(settings.database,include_recent=True,runner=run))['events']==2
+    assert calls.count('event_curator')==calls.count('event_writer')==2
+
+
+@pytest.mark.parametrize('change',['child_ownership','child_original','manifest_cover'])
+def test_isolation_manifest_tampering_stops_before_model_or_settlement(settings,monkeypatch,change):
+    from serein.extensions import pipeline_groups as groups
+    isolation_inputs(settings)
+    real=groups.freeze
+    def freeze(*args):
+        assert real(*args)
+        raise asyncio.CancelledError()
+    monkeypatch.setattr(groups,'freeze',freeze)
+    calls=[]
+    async def run(role,request):
+        calls.append(role)
+        return isolation_output(role,request)
+    with pytest.raises(asyncio.CancelledError):asyncio.run(p.advance(settings.database,include_recent=True,runner=run))
+    with Store(settings.database) as store:
+        parent=store.conn.execute("SELECT id,input_json FROM pipeline_batches WHERE json_extract(input_json,'$.isolated_groups') IS NOT NULL").fetchone()
+        data=json.loads(parent['input_json'])
+        if change=='manifest_cover':
+            data['isolated_groups'].pop()
+            store.conn.execute('UPDATE pipeline_batches SET input_json=? WHERE id=?',(json.dumps(data),parent['id']))
+        else:
+            key=data['isolated_groups'][0]['batch_id']
+            child=json.loads(store.conn.execute('SELECT input_json FROM pipeline_batches WHERE id=?',(key,)).fetchone()[0])
+            if change=='child_ownership':child['messages'][0]['id']=999
+            else:child['components'][0]['context_messages'][0]['content']='Synthetic changed frozen original'
+            store.conn.execute('UPDATE pipeline_batches SET input_json=? WHERE id=?',(json.dumps(child),key))
+    assert asyncio.run(p.advance(settings.database,include_recent=True,runner=run))['status']=='needs_repair'
+    assert calls==['track_router']
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==0
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0]==0
 
 
 def test_unchanged_deferred_cut_does_not_create_another_batch(settings):
