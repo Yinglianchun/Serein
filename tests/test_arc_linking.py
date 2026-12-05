@@ -121,3 +121,16 @@ def test_linker_keeps_strict_keys_actions_and_candidate_boundary(output):
     from serein.arc_linking import normalize_decision
     with pytest.raises(ValueError):
         normalize_decision(output,[{'arc_key':'arc:rain-garden'}])
+
+
+def test_prompt_upgrade_does_not_retry_existing_error(tmp_path):
+    settings, event_id = setup(tmp_path)
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE pipeline_arc_links SET status='error',attempts=2,error='synthetic-old-error' WHERE event_id=?", (event_id,))
+        before = dict(store.conn.execute('SELECT * FROM pipeline_arc_links WHERE event_id=?', (event_id,)).fetchone())
+    async def forbidden(_payload):
+        raise AssertionError('Existing errors require explicit recovery')
+    result = asyncio.run(process(settings, invoke_model=forbidden))
+    assert result['processed'] == 0
+    with Store(settings.database, read_only=True) as store:
+        assert dict(store.conn.execute('SELECT * FROM pipeline_arc_links WHERE event_id=?', (event_id,)).fetchone()) == before

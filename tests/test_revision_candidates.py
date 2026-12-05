@@ -22,6 +22,7 @@ def test_promoted_live_event_keeps_originals_and_retires_hint_without_losing_dra
     from serein.compat.events import Events
     from serein.compat.scout import Scout
     from serein.deployment import save_settings
+    from serein.core.event_mailbox import EventMailbox
     from test_live_events import item
     events = Events(settings.database, initialize=True)
     key = events.write_many([item(origin='synthetic:promotion')])['items'][0]['item_id']
@@ -34,8 +35,13 @@ def test_promoted_live_event_keeps_originals_and_retires_hint_without_losing_dra
     save_settings(settings.database, {'features':{'event_to_scene':True}})
     services = Application(settings).services
     original = services.read(key)
+    pending = EventMailbox(settings.database).read(key)
+    selected = services.write('promotion-select', 'mailbox_select', {'event_id': key,
+        'expected_revision': original['document']['revision'],
+        'expected_queue_revision': pending['queue_revision']})
     result = services.write('promotion', 'promote_event', {'event_id':key,
-        'expected_revision':original['document']['revision'], 'title':'Rain scene', 'body_md':'I remember the rain.'})
+        'expected_revision':original['document']['revision'],
+        'expected_queue_revision':selected['queue_revision'], 'title':'Rain scene', 'body_md':'I remember the rain.'})
     scene = services.read(result['id'])
     assert {e['source_id'] for e in scene['evidence']} == {e['source_id'] for e in original['evidence']}
     assert services.read(key)['document'] == original['document']

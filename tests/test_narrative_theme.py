@@ -244,7 +244,8 @@ def mock_anthropic_transport(monkeypatch, respond):
 
 def anthropic_json(value):
     return {'id': 'synthetic-message', 'type': 'message', 'role': 'assistant',
-        'content': [{'type': 'text', 'text': json.dumps(value, ensure_ascii=False)}], 'stop_reason': 'end_turn'}
+        'content': [{'type': 'thinking', 'thinking': 'Synthetic private reasoning', 'signature': 'synthetic-signature'},
+                    {'type': 'text', 'text': json.dumps(value, ensure_ascii=False)}], 'stop_reason': 'end_turn'}
 
 
 @pytest.mark.parametrize('reject_request', [False, True])

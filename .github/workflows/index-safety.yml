@@ -30,6 +30,8 @@ jobs:
           tests/test_track_continuation_parity.py tests/test_pipeline_scenes.py
           tests/test_pipeline_investigation.py tests/test_hook_source_refs.py
           tests/test_vectors.py tests/test_live_index_worker.py tests/test_public_settings.py
+          tests/test_arc_linking.py tests/test_auto_arc_scout.py tests/test_narrative_theme.py
+          tests/test_narrative_candidates.py tests/test_narrative_writer_compat.py tests/test_revision_candidates.py
           tests/test_chat_resume.py tests/test_resume_shadows.py
           tests/test_chat_image_transport.py tests/test_chat_upstream_errors.py
           tests/test_chat_eyes_fallback.py
