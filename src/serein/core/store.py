@@ -170,7 +170,9 @@ class Store:
         return self.read(document_id)
 
     def set_lifecycle(self, document_id, lifecycle):
-        with self.transaction():
+        # Claim the write transaction before reading: a concurrent index poll
+        # can otherwise commit between this read and UPDATE (BUSY_SNAPSHOT).
+        with self.transaction(immediate=True):
             row = self.read(document_id)
             if row is None:
                 raise KeyError(document_id)

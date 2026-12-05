@@ -182,6 +182,49 @@ def test_candidate_material_titles_pagination_and_current_read_access(settings):
         assert client.get(path, params={'limit':101}).status_code == 422
 
 
+def test_candidate_lifecycle_write_survives_concurrent_index_poll(settings, monkeypatch):
+    """Run the unchanged API case with the real index poll after lifecycle reads."""
+    import sys
+    import threading
+    from serein.recall import worker
+    read_ready, worker_started, worker_done = (threading.Event() for _ in range(3))
+    original_read, original_update = Store.read, worker.update_pending
+    errors, interleaved = [], []
+
+    def update(*args, **kwargs):
+        if not kwargs.get('background_poll'):
+            return original_update(*args, **kwargs)
+        assert read_ready.wait(10)
+        worker_started.set()
+        try:
+            return original_update(*args, **kwargs)
+        except BaseException as error:
+            errors.append(error)
+            raise
+        finally:
+            worker_done.set()
+
+    def read(store, document_id, *args, **kwargs):
+        result = original_read(store, document_id, *args, **kwargs)
+        if document_id == 'scene_0' and sys._getframe(1).f_code.co_name == 'set_lifecycle':
+            assert store.conn.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+            interleaved.append(True)
+            read_ready.set()
+            assert worker_started.wait(10)
+            # A deferred read lets the poll commit and invalidates its snapshot.
+            # A write transaction holds the poll until lifecycle commit instead.
+            worker_done.wait(0.5)
+        return result
+
+    monkeypatch.setattr(Store, 'read', read)
+    monkeypatch.setattr(worker, 'update_pending', update)
+    try:
+        test_candidate_material_titles_pagination_and_current_read_access(settings)
+        assert interleaved and worker_done.wait(10) and not errors
+    finally:
+        read_ready.set()
+
+
 def test_scan_uses_configured_theme_model_to_create_blank_collecting_arc(settings, monkeypatch):
     from fastapi.testclient import TestClient
     from serein.api.http import create_app
