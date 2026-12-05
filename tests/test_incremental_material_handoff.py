@@ -117,12 +117,16 @@ def test_full_event_extension_recovers_without_repeating_impossible_append(setti
             assert {m['id'] for m in request['messages']}==set(new_ids)
             assert request['event']['capacity_recovery']['base_event_id']==old['item_id']
         return output
-    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=continuation))
     if mode is None:
-        assert result['events']==0 and result['processed_originals']==0 and result['deferred']==2
+        with pytest.raises(p.StageOutputError, match='cannot safely create a follow-up Event'):
+            asyncio.run(p.advance(settings.database,include_recent=True,runner=continuation))
         assert not writers
         assert _active_details(settings.database)==[old]
+        with Store(settings.database,read_only=True) as store:
+            assert not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id IN (?,?)',
+                                          new_ids).fetchone()
         return
+    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=continuation))
     assert result['events']==1 and result['processed_originals']==2 and len(writers)==1
     with Store(settings.database,read_only=True) as store:
         previous=store.conn.execute('SELECT body,status FROM fact_events WHERE item_id=?',(old['item_id'],)).fetchone()

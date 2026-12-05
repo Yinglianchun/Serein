@@ -27,6 +27,7 @@ jobs:
           tests/test_pipeline_limits.py tests/test_latest_pipeline.py
           tests/test_event_append_capacity.py tests/test_protected_append_sources.py
           tests/test_writer_append_policy.py tests/test_pipeline_append.py
+          tests/test_incremental_material_handoff.py tests/test_pipeline_materials.py
           tests/test_pipeline_pending.py tests/test_pipeline_batch_recovery.py
           tests/test_pipeline_continuity.py tests/test_pipeline_admission.py
           tests/test_track_continuation_parity.py tests/test_pipeline_scenes.py
