@@ -118,7 +118,8 @@ class Store:
                manual_surface=True, metadata=None, revision=1, created_at=None,
                updated_at=None):
         timestamp = now()
-        with self.transaction():
+        # Reserve the writer before checking identity against a read snapshot.
+        with self.transaction(immediate=True):
             if self.read(document_id) or self.conn.execute(
                 "SELECT 1 FROM deletions WHERE document_id=?", (document_id,)
             ).fetchone():
