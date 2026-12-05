@@ -2,7 +2,7 @@
 from copy import deepcopy
 import json
 
-from ..core.store import Store, encode, digest
+from ..core.store import Store, Conflict, encode, digest, now
 
 
 def group_id(parent_id,component):
@@ -21,6 +21,7 @@ def freeze(database, batch, data):
     # dependency on a sibling. All richer/legacy contracts use the old path.
     if (len(parts) < 2 or data.get('tracks') or data.get('recent') or data.get('parked')
             or data.get('resume_pending_id') or data.get('rebatch_of')
+            or data.get('rebuild_of') or data.get('isolation_detached_from')
             or data['input_policy'].get('round_gate_enabled')):
         return False
     seen = set(); tracks = set()
@@ -37,6 +38,9 @@ def freeze(database, batch, data):
             return False
         seen.update(ids); tracks.update(c['track_ids'])
     if seen != {m['id'] for m in data['routing_messages']}:
+        return False
+    if any(not any({m['id'] for m in unit}.issubset({m['id'] for m in c['messages']}) for c in parts)
+           for unit in p.dialogue_units(data['routing_messages'])):
         return False
     with Store(database) as store, store.transaction(immediate=True):
         if store.conn.execute("SELECT 1 FROM pipeline_pending_materials WHERE status IN ('open','running')").fetchone():
@@ -135,3 +139,116 @@ def hold(database, batch, results):
     with Store(database) as store:
         store.conn.execute("UPDATE pipeline_batches SET status='paused_failure',result_json=? WHERE id=?", (encode(result), batch['id']))
     return result
+
+
+def recovery_plan(store,parent_id):
+    """Validate the original partition and receipts without mutating a preview."""
+    from . import pipeline as p
+    from .pipeline_recovery import _message_key
+    parent=store.conn.execute('SELECT rowid AS queue_order,* FROM pipeline_batches WHERE id=?',(parent_id,)).fetchone()
+    if parent is None:raise Conflict('Missing isolation parent')
+    if parent['status']=='done':return None
+    data=json.loads(parent['input_json'])
+    if not data.get('isolated_groups') or parent['status'].startswith('superseded_'):
+        raise Conflict('Isolation recovery has already changed; refresh its material')
+    if not store.conn.execute('SELECT 1 FROM pipeline_batches b WHERE b.id=? AND '+p.SCOPE_HEAD,(parent_id,)).fetchone():
+        raise Conflict('Earlier work in this chat must finish before isolation recovery')
+    originals={m['id']:m for m in data['messages']};covered=set();active=[];completed=[]
+    for entry in data['isolated_groups']:
+        ids=set(entry['source_ids'])
+        if not ids or covered & ids or not ids.issubset(originals):raise Conflict('Isolation partition changed')
+        covered.update(ids)
+        row=store.conn.execute('SELECT rowid AS queue_order,* FROM pipeline_batches WHERE id=?',(entry['batch_id'],)).fetchone()
+        if row is None:raise Conflict('Missing isolated material')
+        frozen=json.loads(row['input_json'])
+        if row['status']=='done':
+            receipt=json.loads(row['result_json'] or '{}').get('isolation_receipt')
+            if receipt!={'parent':parent_id,'group_id':entry['group_id'],'source_ids':entry['source_ids']}:
+                raise Conflict('Completed isolated receipt changed')
+            completed.append(row['id']);continue
+        if (row['status'].startswith('superseded_') or frozen.get('isolation_parent')!=parent_id
+                or frozen.get('isolation_group_id')!=entry['group_id']
+                or {m['id'] for m in frozen['messages']}!=ids
+                or len(frozen.get('components',[]))!=1
+                or group_id(parent_id,frozen['components'][0])!=entry['group_id']):
+            raise Conflict('Active isolated material changed')
+        for key in ids:
+            raw=store.conn.execute('SELECT * FROM raw_events WHERE id=?',(key,)).fetchone()
+            if raw is None or _message_key(p.message(raw))!=_message_key(originals[key]):raise Conflict('Retained original changed')
+            if store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=?',(key,)).fetchone():raise Conflict('Retained original already settled')
+        active.append(dict(row))
+    if covered!=set(originals):raise Conflict('Isolation partition no longer covers its originals')
+    return dict(parent),data,active,completed
+
+
+def recovery_head(store,batch_id,data):
+    parent_id=data.get('isolation_parent')
+    if not parent_id:return False
+    plan=recovery_plan(store,parent_id)
+    return bool(plan and plan[2] and plan[2][0]['id']==batch_id)
+
+
+def parent_recovery_data(store,parent_id):
+    plan=recovery_plan(store,parent_id)
+    if not plan or not plan[2]:raise Conflict('No unfinished isolation groups to recover')
+    parent,data,active,completed=plan
+    ids={m['id'] for child in active for m in json.loads(child['input_json'])['messages']}
+    fresh=deepcopy(data)
+    fresh['messages']=[m for m in data['messages'] if m['id'] in ids]
+    fresh['routing_messages']=[m for m in data['routing_messages'] if m['id'] in ids]
+    fresh['parked']=[]
+    fresh['isolation_detached_from']={'parent_batch_id':parent_id,'active_batch_ids':[c['id'] for c in active]}
+    fresh.pop('isolated_groups',None);fresh.pop('components',None);fresh.pop('routing_result',None)
+    return fresh,active,completed
+
+
+def detach_for_recovery(store,batch_id):
+    """Atomically hand unfinished groups to the existing serial recovery queue.
+
+    Called inside the SAME transaction as explicit replacement/reset. Completed
+    groups and their operation IDs, Events, receipts and jobs remain untouched.
+    """
+    row=store.conn.execute('SELECT input_json FROM pipeline_batches WHERE id=?',(batch_id,)).fetchone()
+    data=json.loads(row[0]) if row else {}
+    if not data.get('isolation_parent'):return
+    plan=recovery_plan(store,data['isolation_parent'])
+    if plan is None:return
+    parent,frozen,active,completed=plan
+    if not active or active[0]['id']!=batch_id:raise Conflict('Recover the earlier retained group first')
+    for child in active:
+        material=json.loads(child['input_json'])
+        material['isolation_detached_from']={'parent_batch_id':parent['id'],'group_id':material.pop('isolation_group_id')}
+        material.pop('isolation_parent')
+        material['queue_order']=frozen.get('queue_order',parent['queue_order'])
+        material['recovery_path']=frozen.get('recovery_path','')+f"group/{child['queue_order']:016d}/"
+        store.conn.execute('UPDATE pipeline_batches SET input_json=? WHERE id=?',(encode(material),child['id']))
+    audit={'status':'superseded_repair','recovery_action':'detach_isolated_groups','confirmed_at':now(),
+           'replacement_batch_ids':[c['id'] for c in active],'completed_batch_ids':completed,
+           'previous_result':json.loads(parent['result_json'] or '{}')}
+    store.conn.execute("UPDATE pipeline_batches SET status='superseded_repair',result_json=? WHERE id=?",(encode(audit),parent['id']))
+
+
+def retry_parent(database,parent_id):
+    """Explicit retry resets only unfinished group jobs, in one transaction."""
+    from . import pipeline as p
+    with Store(database) as store,store.transaction(immediate=True):
+        plan=recovery_plan(store,parent_id)
+        if not plan or plan[0]['status']!='paused_failure':raise Conflict('Isolation retry state changed; refresh')
+        parent,data,active,_=plan
+        if data.get('runtime_revision')!=p.runtime_revision():raise Conflict('Runtime changed; explicitly rebuild the retained groups')
+        for child in active:
+            frozen=json.loads(child['input_json'])
+            if child['status'] not in ('pending','paused_failure','waiting_materials') or frozen.get('runtime_revision')!=p.runtime_revision():
+                raise Conflict('Retained group requires explicit repair rather than retry')
+        for child in active:
+            jobs=store.conn.execute("SELECT id FROM pipeline_jobs WHERE batch_id=? AND (output_json IS NULL OR json_extract(output_json,'$._host_curator_omission') IS NOT NULL)",(child['id'],)).fetchall()
+            for job in jobs:
+                number=store.conn.execute('SELECT count(*)+1 FROM pipeline_attempts WHERE job_id=?',(job['id'],)).fetchone()[0]
+                store.conn.execute('INSERT INTO pipeline_attempts(job_id,attempt,created_at,output_text,error) VALUES (?,?,?,?,?)',
+                                   (job['id'],number,now(),'','curator_omission_retry_reset'))
+                store.conn.execute('UPDATE pipeline_jobs SET output_json=NULL WHERE id=?',(job['id'],))
+            store.conn.execute('DELETE FROM pipeline_job_failures WHERE job_id IN (SELECT id FROM pipeline_jobs WHERE batch_id=? AND output_json IS NULL)',(child['id'],))
+            store.conn.execute("UPDATE pipeline_batches SET status='pending',result_json=NULL WHERE id=?",(child['id'],))
+            store.conn.execute("UPDATE pipeline_pending_materials SET status='running',updated_at=? WHERE batch_id=? AND status='open'",(now(),child['id']))
+        store.conn.execute("UPDATE pipeline_batches SET status='pending',result_json=NULL WHERE id=?",(parent_id,))
+    return {'status':'resumed','batch_id':parent_id}

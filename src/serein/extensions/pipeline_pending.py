@@ -24,7 +24,10 @@ def retain_legacy_batches(conn):
     from . import pipeline as p
     revision=p.runtime_revision()
     for row in conn.execute("""SELECT * FROM pipeline_batches
-        WHERE status IN ('pending','routing_only','retry_wait','needs_repair')
+        WHERE (status IN ('pending','routing_only','retry_wait','needs_repair')
+               OR (status IN ('paused_failure','waiting_materials') AND
+                   (json_extract(input_json,'$.isolation_parent') IS NOT NULL
+                    OR json_extract(input_json,'$.isolated_groups') IS NOT NULL)))
           AND (status<>'needs_repair' OR COALESCE(json_extract(result_json,'$.repair_kind'),'')<>'runtime_contract')
           AND (json_extract(input_json,'$.contract') IS NULL OR json_extract(input_json,'$.contract')<>?
                OR json_extract(input_json,'$.runtime_revision') IS NULL OR json_extract(input_json,'$.runtime_revision')<>?)""",
@@ -32,7 +35,7 @@ def retain_legacy_batches(conn):
         detail={'status':'needs_repair','batch_id':row['id'],'scope':row['scope'],'repair_kind':'runtime_contract',
                 'reason':'版本已更新，旧任务原话与输出已保留；可按当前设置重新整理或预览拆批。',
                 'note':'其他聊天可继续，旧任务不会自动重发。'}
-        if row['status']=='needs_repair':detail['previous_result']=json.loads(row['result_json'] or '{}')
+        if row['status']=='needs_repair' or row['result_json']:detail['previous_result']=json.loads(row['result_json'] or '{}')
         conn.execute("UPDATE pipeline_batches SET status='needs_repair',result_json=? WHERE id=?",(encode(detail),row['id']))
     for row in conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.status IN ('needs_repair','paused_failure','waiting_materials') AND json_extract(b.input_json,'$.isolated_groups') IS NULL AND NOT EXISTS (SELECT 1 FROM pipeline_pending_materials pm WHERE pm.batch_id=b.id)").fetchall():
         data=json.loads(row['input_json'])
@@ -272,8 +275,10 @@ def resume(database,pending_id,*,replan=False):
         row=store.conn.execute("SELECT pm.*,b.input_json,b.status AS batch_status,b.rowid AS queue_order,b.result_json AS previous_result FROM pipeline_pending_materials pm JOIN pipeline_batches b ON b.id=pm.batch_id WHERE pm.id=? AND pm.status='open'",(pending_id,)).fetchone()
         if row is None:raise Conflict('待办已被领取或完成，请刷新')
         data=json.loads(row['input_json']);ids=set(json.loads(row['source_ids_json']))
-        if data.get('isolation_parent') and replan:
-            raise Conflict('Isolated frozen work requires its original plan; rebuild is not supported for this initial isolation contract')
+        if data.get('isolation_parent') and replan and row['batch_status']!='done':
+            from .pipeline_groups import detach_for_recovery
+            detach_for_recovery(store,row['batch_id'])
+            data=json.loads(store.conn.execute('SELECT input_json FROM pipeline_batches WHERE id=?',(row['batch_id'],)).fetchone()[0])
         if not replan and resume_requires_replan(store.conn,row,data,ids):
             raise Conflict('这批切分已完成，原话全部暂缓，没有待补写的 Event。可以等待后续材料，或选择“重新切分，保留归线”。')
         if data.get('runtime_revision')!=p.runtime_revision() and not replan:raise Conflict('版本已变化，请选择重新切分，不复用旧执行计划')
@@ -293,6 +298,7 @@ def resume(database,pending_id,*,replan=False):
         if row['batch_status']=='done' or replan:
             new_id='pipeline:'+uuid4().hex
             fresh=deepcopy(data);fresh.pop('task_snapshot_compacted',None)
+            fresh.pop('isolation_parent',None);fresh.pop('isolation_group_id',None)
             fresh.setdefault('queue_order',row['queue_order'])
             fresh['pending_previous_batch_id']=batch_id
             fresh['messages']=[m for m in data.get('messages',data['routing_messages']) if m['id'] in ids]

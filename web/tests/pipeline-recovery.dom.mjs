@@ -63,6 +63,19 @@ function held(kind='routing_evidence'){
     blocked_scopes:[{batch_id:'batch-synthetic',scope:'synthetic',hold_status:'needs_repair',repair_kind:kind,reason:'synthetic hold'}]};
 }
 
+test('an upgraded isolated parent keeps rebuild confirmation scoped to that parent',async()=>{
+  const value=held('runtime_contract');
+  value.result.batch_id='pipeline:isolated-parent';
+  value.blocked_scopes[0].batch_id='pipeline:isolated-parent';
+  value.blocked_scopes.push({...value.blocked_scopes[0],batch_id:'pipeline:group:failed-child'});
+  await render(value);
+  await click(button('\u67e5\u770b\u91cd\u5efa\u786e\u8ba4'));
+  assert(!requests.some(row=>row.url.endsWith('/rebuild')));
+  await click(button('\u786e\u8ba4\u4f5c\u5e9f\u65e7\u8ba1\u5212\u5e76\u91cd\u65b0\u5f52\u7ebf'));
+  assert.deepEqual(requests.find(row=>row.url.endsWith('/rebuild')).body,
+    {batch_id:'pipeline:isolated-parent',confirm:'REBUILD_PIPELINE_BATCH'});
+});
+
 test('runtime contract explains the hold and requires explicit rebuild confirmation',async()=>{
   await render(held('runtime_contract'));
   assert.match(document.body.textContent,/重新校验不会迁移旧计划/);

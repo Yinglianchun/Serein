@@ -1353,7 +1353,9 @@ def retry_batch(database,batch_id):
     initialize(database)
     with Store(database,read_only=True) as store:
         parent=store.conn.execute("SELECT 1 FROM pipeline_batches WHERE id=? AND json_extract(input_json,'$.isolated_groups') IS NOT NULL",(batch_id,)).fetchone()
-        if parent:raise ValueError('Resume the retained material for the failed isolated group; the parent has no retryable model job')
+        if parent:
+            from .pipeline_groups import retry_parent
+            return retry_parent(database,batch_id)
         retained=store.conn.execute("SELECT id FROM pipeline_pending_materials WHERE batch_id=? AND status='open' AND EXISTS (SELECT 1 FROM pipeline_batches WHERE id=? AND status='waiting_materials')",(batch_id,batch_id)).fetchone()
     if retained:return pending_materials.resume(database,retained['id'])
     with Store(database) as store,store.transaction(immediate=True):

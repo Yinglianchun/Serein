@@ -178,7 +178,7 @@ def test_independent_failure_settles_sibling_and_explicit_resume(settings, faile
     client=TestClient(create_app(settings,token='synthetic',live=True),headers={'Authorization':'Bearer synthetic'})
     detail=client.get('/v1/pipeline/pending/'+str(retained['id']))
     assert detail.status_code==200 and detail.json()['jobs']
-    assert client.post('/v1/pipeline/resume-pending',json={'pending_id':retained['id'],'replan':True}).status_code==400
+    assert client.post('/v1/pipeline/resume-pending',json={'pending_id':retained['id'],'replan':'invalid'}).status_code==400
     assert client.post('/v1/pipeline/resume-pending',json={'pending_id':retained['id']}).json()['status']=='resumed'
     async def repaired(role, request):
         return await run(role, request, fail=False)
