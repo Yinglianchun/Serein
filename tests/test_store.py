@@ -21,6 +21,65 @@ def setup_evidence(store):
     return a, b
 
 
+@pytest.mark.parametrize('hold_index_write', [False, True])
+def test_create_claims_write_before_read_during_real_index_poll(store, tmp_path, monkeypatch, hold_index_write):
+    import sys
+    import threading
+    from serein.config import Settings
+    from serein.core.search import build_index
+    from serein.recall import index_safety, worker
+    settings = Settings(store.path, tmp_path/'index.sqlite', writable=True)
+    store.conn.execute('PRAGMA journal_mode=WAL')
+    build_index(settings.database, settings.index)
+    read_ready, writer_active, foreground_done, worker_done = (threading.Event() for _ in range(4))
+    original_read, original_write = Store.read, index_safety._write
+    errors = []
+
+    def write(connection, state):
+        if threading.current_thread() is thread and state['status'] == 'running':
+            if hold_index_write:
+                with connection.transaction(immediate=True):
+                    original_write(connection, state)
+                    writer_active.set()
+                    assert foreground_done.wait(10)
+            else:
+                original_write(connection, state)
+                writer_active.set()
+        else:
+            original_write(connection, state)
+
+    def read(connection, key, *args, **kwargs):
+        result = original_read(connection, key, *args, **kwargs)
+        if key == 'concurrent-scene' and sys._getframe(1).f_code.co_name == 'create':
+            read_ready.set()
+            (writer_active if hold_index_write else worker_done).wait(.5)
+        return result
+
+    def poll():
+        try:
+            assert read_ready.wait(10)
+            worker.update_pending(settings, background_poll=True)
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            worker_done.set()
+
+    thread = threading.Thread(target=poll, name='synthetic-index-poll')
+    monkeypatch.setattr(Store, 'read', read)
+    monkeypatch.setattr(index_safety, '_write', write)
+    thread.start()
+    try:
+        try:
+            store.create('concurrent-scene', 'scene', 'Created once', 'Exact authored body')
+        finally:
+            foreground_done.set()
+        assert worker_done.wait(10) and writer_active.is_set() and not errors
+        assert store.read('concurrent-scene')['body_md'] == 'Exact authored body'
+    finally:
+        read_ready.set(); foreground_done.set(); thread.join(10)
+        assert not thread.is_alive()
+
+
 def test_full_coverage_hides_event_without_archiving_or_revising(store):
     a, b = setup_evidence(store)
     store.bind("scene_1", a)

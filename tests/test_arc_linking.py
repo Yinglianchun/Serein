@@ -1,4 +1,8 @@
 import asyncio
+import json
+
+import httpx
+import pytest
 
 from serein.arc_linking import candidate_arcs, enqueue, initialize, process
 from serein.bootstrap import initialize as bootstrap
@@ -6,6 +10,7 @@ from serein.compat.events import Events
 from serein.compat.narratives import narrative_transaction
 from serein.config import Settings
 from serein.core.store import Store
+from serein.deployment import save_settings
 
 
 def setup(tmp_path):
@@ -63,3 +68,69 @@ def test_no_keyword_candidate_skips_model_and_leaves_event_unbound(tmp_path):
     assert result['status']=='unassigned'
     with Store(settings.database) as store:
         assert not store.conn.execute('SELECT 1 FROM fact_event_arc_links WHERE event_id=?',(event_id,)).fetchone()
+
+
+@pytest.mark.parametrize('protocol', ['openai', 'anthropic'])
+@pytest.mark.parametrize('action', ['attach', 'unassigned'])
+@pytest.mark.parametrize('fenced', [False, True])
+def test_linker_model_transport_supplies_output_contract(tmp_path, monkeypatch, protocol, action, fenced):
+    from serein import model_runtime
+
+    settings,event_id=setup(tmp_path)
+    save_settings(settings.database, {'models':[{'id':'linker','model':'synthetic-linker',
+        'base_url':'https://model.example.invalid/v1','protocol':protocol,'api_key':'synthetic'}],
+        'assignments':{'arc_linker':'linker'}})
+    decision={'action':action,'arc_key':'arc:rain-garden' if action=='attach' else '',
+              'reason':'Synthetic routing decision'}
+    calls=[]
+    def respond(request):
+        body=json.loads(request.content);calls.append(body)
+        system=body['system'] if protocol=='anthropic' else body['messages'][0]['content']
+        assert all('"'+key+'"' in system for key in ('action','arc_key','reason'))
+        assert '"attach"' in system and '"unassigned"' in system and '""' in system
+        content=json.dumps(decision)
+        if fenced:content='```json\n'+content+'\n```'
+        if protocol=='anthropic':
+            return httpx.Response(200,json={'type':'message','role':'assistant',
+                'content':[{'type':'text','text':content}],'stop_reason':'end_turn'})
+        return httpx.Response(200,json={'choices':[{'message':{'content':content}}]})
+    actual_client=httpx.AsyncClient
+    monkeypatch.setattr(model_runtime.httpx,'AsyncClient',
+        lambda **kwargs:actual_client(**kwargs,transport=httpx.MockTransport(respond)))
+    result=asyncio.run(process(settings))
+    assert result['status']==('linked' if action=='attach' else 'unassigned')
+    assert len(calls)==1
+    with Store(settings.database,read_only=True) as store:
+        row=store.conn.execute('SELECT status,attempts,decision_json FROM pipeline_arc_links WHERE event_id=?',(event_id,)).fetchone()
+        assert row['status']==result['status'] and row['attempts']==1
+        assert json.loads(row['decision_json'])==decision
+        links=store.conn.execute('SELECT arc_key FROM fact_event_arc_links WHERE event_id=?',(event_id,)).fetchall()
+        assert [row[0] for row in links]==(['arc:rain-garden'] if action=='attach' else [])
+
+
+@pytest.mark.parametrize('output', [
+    {}, {'action':'attach','arc_key':'arc:rain-garden'},
+    {'action':'attach','arc_key':'arc:rain-garden','reason':'Synthetic','extra':True},
+    {'action':'attach','arc_id':'arc:rain-garden','reason':'Synthetic'},
+    {'action':'create','arc_key':'arc:rain-garden','reason':'Synthetic'},
+    {'action':'attach','arc_key':'arc:invented','reason':'Synthetic'},
+    {'action':'unassigned','arc_key':'arc:rain-garden','reason':'Synthetic'},
+    {'action':'unassigned','arc_key':'','reason':'   '},
+])
+def test_linker_keeps_strict_keys_actions_and_candidate_boundary(output):
+    from serein.arc_linking import normalize_decision
+    with pytest.raises(ValueError):
+        normalize_decision(output,[{'arc_key':'arc:rain-garden'}])
+
+
+def test_prompt_upgrade_does_not_retry_existing_error(tmp_path):
+    settings, event_id = setup(tmp_path)
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE pipeline_arc_links SET status='error',attempts=2,error='synthetic-old-error' WHERE event_id=?", (event_id,))
+        before = dict(store.conn.execute('SELECT * FROM pipeline_arc_links WHERE event_id=?', (event_id,)).fetchone())
+    async def forbidden(_payload):
+        raise AssertionError('Existing errors require explicit recovery')
+    result = asyncio.run(process(settings, invoke_model=forbidden))
+    assert result['processed'] == 0
+    with Store(settings.database, read_only=True) as store:
+        assert dict(store.conn.execute('SELECT * FROM pipeline_arc_links WHERE event_id=?', (event_id,)).fetchone()) == before

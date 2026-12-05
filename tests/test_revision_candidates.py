@@ -22,6 +22,7 @@ def test_promoted_live_event_keeps_originals_and_retires_hint_without_losing_dra
     from serein.compat.events import Events
     from serein.compat.scout import Scout
     from serein.deployment import save_settings
+    from serein.core.event_mailbox import EventMailbox
     from test_live_events import item
     events = Events(settings.database, initialize=True)
     key = events.write_many([item(origin='synthetic:promotion')])['items'][0]['item_id']
@@ -34,8 +35,13 @@ def test_promoted_live_event_keeps_originals_and_retires_hint_without_losing_dra
     save_settings(settings.database, {'features':{'event_to_scene':True}})
     services = Application(settings).services
     original = services.read(key)
+    pending = EventMailbox(settings.database).read(key)
+    selected = services.write('promotion-select', 'mailbox_select', {'event_id': key,
+        'expected_revision': original['document']['revision'],
+        'expected_queue_revision': pending['queue_revision']})
     result = services.write('promotion', 'promote_event', {'event_id':key,
-        'expected_revision':original['document']['revision'], 'title':'Rain scene', 'body_md':'I remember the rain.'})
+        'expected_revision':original['document']['revision'],
+        'expected_queue_revision':selected['queue_revision'], 'title':'Rain scene', 'body_md':'I remember the rain.'})
     scene = services.read(result['id'])
     assert {e['source_id'] for e in scene['evidence']} == {e['source_id'] for e in original['evidence']}
     assert services.read(key)['document'] == original['document']
@@ -174,6 +180,49 @@ def test_candidate_material_titles_pagination_and_current_read_access(settings):
         assert not client.get(path).json()['items'][0]['title']
         assert client.get(path, params={'offset':-1}).status_code == 422
         assert client.get(path, params={'limit':101}).status_code == 422
+
+
+def test_candidate_lifecycle_write_survives_concurrent_index_poll(settings, monkeypatch):
+    """Run the unchanged API case with the real index poll after lifecycle reads."""
+    import sys
+    import threading
+    from serein.recall import worker
+    read_ready, worker_started, worker_done = (threading.Event() for _ in range(3))
+    original_read, original_update = Store.read, worker.update_pending
+    errors, interleaved = [], []
+
+    def update(*args, **kwargs):
+        if not kwargs.get('background_poll'):
+            return original_update(*args, **kwargs)
+        assert read_ready.wait(10)
+        worker_started.set()
+        try:
+            return original_update(*args, **kwargs)
+        except BaseException as error:
+            errors.append(error)
+            raise
+        finally:
+            worker_done.set()
+
+    def read(store, document_id, *args, **kwargs):
+        result = original_read(store, document_id, *args, **kwargs)
+        if document_id == 'scene_0' and sys._getframe(1).f_code.co_name == 'set_lifecycle':
+            assert store.conn.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+            interleaved.append(True)
+            read_ready.set()
+            assert worker_started.wait(10)
+            # A deferred read lets the poll commit and invalidates its snapshot.
+            # A write transaction holds the poll until lifecycle commit instead.
+            worker_done.wait(0.5)
+        return result
+
+    monkeypatch.setattr(Store, 'read', read)
+    monkeypatch.setattr(worker, 'update_pending', update)
+    try:
+        test_candidate_material_titles_pagination_and_current_read_access(settings)
+        assert interleaved and worker_done.wait(10) and not errors
+    finally:
+        read_ready.set()
 
 
 def test_scan_uses_configured_theme_model_to_create_blank_collecting_arc(settings, monkeypatch):

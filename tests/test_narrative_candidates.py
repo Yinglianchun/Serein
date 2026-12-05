@@ -9,7 +9,7 @@ from serein.compat import narrative_candidates as candidates
 from serein.compat.germany.narrative_revision_scout import build_keyword_corridors, build_new_roll_candidate_prompt
 from serein.compat.scout import Scout
 from serein.config import Settings
-from serein.core.store import Store
+from serein.core.store import Store, digest
 from serein.deployment import save_settings
 from serein.recall.index import Search, build_index
 from serein.tagging_entities import snapshot, validate
@@ -232,3 +232,76 @@ def test_public_semantic_lane_uses_prepared_selected_model_and_fails_soft(tmp_pa
     result, status = asyncio.run(candidates.semantic_candidates(original, [seed, other], [seed]))
     assert result == {} and status == {'status': 'failed', 'failed_queries': 1}
     assert seen == [selected]
+
+
+def stored_scout_event(settings, content, label='one'):
+    from serein.compat.events import Events
+    result=Events(settings.database).write_many([{'type':'event','title':'Orion chapter '+label,
+        'body':'Orion project gained a new chapter '+label,'origin_id':'synthetic-scout:'+label,
+        'source_refs':[{'source_system':'synthetic','session_id':'synthetic-session','message_id':label,
+            'role':'user','created_at':'2026-09-15T10:00:00+08:00','content':content,'binding_method':'synthetic'}]}])
+    return result['items'][0]['item_id']
+
+
+@pytest.mark.parametrize('original', [
+    '  Synthetic original  ', '\r\n\tSynthetic original\t\r\n', '\u3000Synthetic original\u00a0',
+])
+def test_nightly_scout_verifies_persisted_original_before_display_trimming(live, tmp_path, monkeypatch, original):
+    settings,_=live
+    event_id=stored_scout_event(settings,original)
+    enable_scout(settings)
+    config=tmp_path/'scout.yaml'
+    config.write_text('narrative_rolls:\n  new_roll_scout_enabled: true\n  hybrid_candidates_enabled: false\n',encoding='utf-8')
+    settings=replace(settings,background={'germany_config_file':str(config)})
+    with Store(settings.database,read_only=True) as store:
+        before=tuple(store.conn.execute('SELECT content,content_sha256 FROM fact_event_sources WHERE item_id=?',(event_id,)).fetchone())
+        assert before==(original,digest(original))
+        assert store.conn.execute('SELECT 1 FROM sources WHERE content=?',(original,)).fetchone()
+    captured=[]
+    async def propose(**kwargs):
+        captured.append(kwargs['corridors'])
+        assert kwargs['corridors'][0]['seed']['source_excerpt']==original.strip()
+        return []
+    monkeypatch.setattr('serein.compat.germany.narrative_scan.propose_new_roll_candidates',propose)
+    monkeypatch.setattr(Scout,'role_rules',lambda self:'Synthetic scout rules')
+    result=asyncio.run(Scout(settings)._scan_narrative_revision_inbox())
+    assert result['external_scout_status']=='ok' and len(captured)==1
+    assert result['unbound_events_checked']==1
+    with Store(settings.database,read_only=True) as store:
+        assert tuple(store.conn.execute('SELECT content,content_sha256 FROM fact_event_sources WHERE item_id=?',(event_id,)).fetchone())==before
+
+
+@pytest.mark.parametrize('content,hash_override', [
+    ('Changed original',None), (' Original ',None), ('', 'matching'),
+    (' \r\n\t', 'matching'), ('Original','0'*64),
+])
+def test_scout_still_rejects_tampered_missing_or_blank_originals(live, content, hash_override):
+    settings,_=live
+    event_id=stored_scout_event(settings,'Original')
+    with Store(settings.database) as store:
+        store.conn.execute('UPDATE fact_event_sources SET content=?,content_sha256=? WHERE item_id=?',
+            (content,digest(content) if hash_override=='matching' else hash_override or digest('Original'),event_id))
+    with pytest.raises(RuntimeError,match='narrative_scout_event_source_drift:'+event_id):
+        Scout(settings)._hydrate_event_scout_material({'source_type':'event','source_id':event_id})
+
+
+def test_nightly_scout_keeps_fail_closed_policy_on_source_drift(live, tmp_path, monkeypatch):
+    settings,_=live
+    stored_scout_event(settings,'Valid original','valid')
+    broken=stored_scout_event(settings,'Original','broken')
+    with Store(settings.database) as store:
+        store.conn.execute('UPDATE fact_event_sources SET content=? WHERE item_id=?',(' Original ',broken))
+    enable_scout(settings)
+    config=tmp_path/'scout.yaml'
+    config.write_text('narrative_rolls:\n  new_roll_scout_enabled: true\n  hybrid_candidates_enabled: false\n',encoding='utf-8')
+    settings=replace(settings,background={'germany_config_file':str(config)})
+    calls=[]
+    async def propose(**kwargs):
+        calls.append(kwargs)
+        return []
+    monkeypatch.setattr('serein.compat.germany.narrative_scan.propose_new_roll_candidates',propose)
+    monkeypatch.setattr(Scout,'role_rules',lambda self:'Synthetic scout rules')
+    result=asyncio.run(Scout(settings)._scan_narrative_revision_inbox())
+    assert result['external_scout_status']=='error' and not calls
+    assert result['external_input_sha256']==''
+    assert result['new_collecting_arcs_created']==result['existing_arcs_updated']==0
