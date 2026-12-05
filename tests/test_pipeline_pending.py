@@ -15,6 +15,76 @@ async def insufficient(role,request):
     return {'evidence_sufficient':False,'self_review':{}} if role=='event_writer' else output_for(role,request)
 
 
+@pytest.mark.parametrize('failed_role', ['event_curator', 'event_writer'])
+@pytest.mark.parametrize('failed_group', [0, 1])
+def test_batch_failure_isolation_baseline_and_explicit_resume(settings, failed_role, failed_group):
+    """Characterize the batch-wide barrier before introducing durable group settlement.
+
+    These are baseline assertions, not the desired isolation behavior. In
+    particular an accepted independent sibling is not yet committed to Events.
+    """
+    ingest(settings, 1)
+    ingest(settings, 2)
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE raw_events SET created_at='2025-01-01T00:02:00Z' WHERE id=3")
+        store.conn.execute("UPDATE raw_events SET created_at='2025-01-01T00:03:00Z' WHERE id=4")
+    calls = []
+    def routed(request):
+        rows = request['messages']
+        return {'message_assignments': [
+            {'source_message_id': row['id'], 'primary_track_ref': 'new:1' if row['id'] <= 2 else 'new:2',
+             'context_track_refs': [], 'routing_role': 'primary_activity'} for row in rows],
+            'track_updates': [
+                {'track_ref': 'new:' + str(i), 'subject': 'Synthetic project ' + str(i),
+                 'throughline': 'Independent synthetic project ' + str(i),
+                 'event_policy': 'rolling_engineering', 'status': 'active'} for i in (1, 2)]}
+    async def run(role, request, *, fail=True):
+        if role == 'track_router':
+            calls.append((role, -1))
+            return routed(request)
+        group = 0 if min(m['id'] for m in request['component']['messages']) <= 2 else 1
+        calls.append((role, group))
+        output = output_for(role, request)
+        if fail and role == failed_role and group == failed_group:
+            output.pop('events' if role == 'event_curator' else 'title')
+        return output
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            asyncio.run(p.advance(settings.database, include_recent=True, runner=run))
+    result = asyncio.run(p.advance(settings.database, include_recent=True, runner=run))
+    assert result['status'] == 'retained'
+    assert calls.count((failed_role, failed_group)) == 3
+    before = list(calls)
+    asyncio.run(p.advance(settings.database, include_recent=True, runner=run))
+    assert calls == before  # The exhausted budget survives another execution.
+    with Store(settings.database, read_only=True) as store:
+        batch = store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?', (result['batch_id'],)).fetchone()
+        components = json.loads(batch['input_json'])['components']
+        assert len(components) == 2
+        assert not ({m['id'] for m in components[0]['messages']} & {m['id'] for m in components[1]['messages']})
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0] == 0
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0] == 0
+        retained = pending.entries(store.conn)[0]
+        assert set(json.loads(store.conn.execute('SELECT source_ids_json FROM pipeline_pending_materials').fetchone()[0])) == {1, 2, 3, 4}
+        accepted = {row['role'] for row in store.conn.execute(
+            'SELECT role FROM pipeline_jobs WHERE batch_id=? AND output_json IS NOT NULL', (batch['id'],))}
+        if failed_group == 1:
+            assert {'event_curator:0', 'event_writer:0:0'} <= accepted
+    assert pending.resume(settings.database, retained['id'])['status'] == 'resumed'
+    async def repaired(role, request):
+        return await run(role, request, fail=False)
+    completed = asyncio.run(p.advance(settings.database, include_recent=True, runner=repaired))
+    assert completed['events'] == 2 and completed['pending'] == 0
+    if failed_group == 1:
+        assert calls.count(('event_curator', 0)) == calls.count(('event_writer', 0)) == 1
+    with Store(settings.database, read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0] == 2
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0] == 4
+    after = list(calls)
+    asyncio.run(p.advance(settings.database, include_recent=True, runner=repaired))
+    assert calls == after
+
+
 def test_unchanged_deferred_cut_does_not_create_another_batch(settings):
     ingest(settings)
     save_settings(settings.database,{'pipeline':{'round_gate_enabled':True}})
