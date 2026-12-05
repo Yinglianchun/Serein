@@ -19,7 +19,11 @@ SYSTEM_PROMPT = """你只判断一条已经正式落库的 Event 是否属于某
 Arc 是长期主题、作品、项目或里程碑的材料目录，不是 Event 边界，也不是叙事正文。
 你只能阅读 Event 的标题、正文，以及程序先按关键词找到的 Arc 卡；不会提供聊天原话或叙事卷正文。
 只有 Event 的主要经历明确推进某条 Arc 时才能 attach。偶然提及、比喻、工具名、同一人物或泛泛相似都必须 unassigned。
-只能选择候选中的一个 arc_key；不得创建 Arc、修改 Event 或撰写叙事卷。只返回合法 JSON。"""
+只能选择候选中的一个 arc_key；不得创建 Arc、修改 Event 或撰写叙事卷。
+只返回一个 JSON 对象，恰好包含 "action"、"arc_key"、"reason" 三个键，不添加其他字段、解释或代码围栏。
+"action" 只能是 "attach" 或 "unassigned"；"arc_key" 必须是字符串，"reason" 必须是非空字符串。
+"attach" 时原样复制 candidate_arcs 中一个真实的 arc_key；"unassigned" 时 arc_key 必须是空字符串 ""。
+无归属的合法示例：{"action":"unassigned","arc_key":"","reason":"候选主题没有得到 Event 主要内容的直接支持"}。"""
 
 
 def initialize(database):
