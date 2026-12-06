@@ -129,8 +129,12 @@ class Reader:
         if document is None:
             return self._result(kind, target, "revision_missing")
         historical = document["body_revision"] != current["revision"]
+        # An explicit read transaction pins current and all following surface
+        # queries. Autocommit readers retain their independent current read.
+        surface = (self.store._surface_state(target, current) if self.store.conn.in_transaction
+                   else self.store.surface_state(target))
         result = self._result(kind, target, current["lifecycle"], readable=True,
-                              document=document, surface_state=self.store.surface_state(target),
+                              document=document, surface_state=surface,
                               evidence_scope="unavailable_for_revision" if historical else "current_bindings")
         if self.store.conn.execute('PRAGMA user_version').fetchone()[0]>=9:
             result['annotations']=[{'id':r['key'],**json.loads(r['payload_json']),'created_at':r['created_at']}
