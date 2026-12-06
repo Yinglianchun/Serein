@@ -37,6 +37,7 @@ jobs:
           tests/test_narrative_candidates.py tests/test_narrative_writer_compat.py tests/test_revision_candidates.py
           tests/test_store.py tests/test_live_narratives.py
           tests/test_chat_resume.py tests/test_resume_shadows.py
+          tests/test_resume_snapshot.py
           tests/test_chat_image_transport.py tests/test_chat_upstream_errors.py
           tests/test_chat_eyes_fallback.py
           tests/test_event_mailbox.py tests/test_writer.py tests/test_http_mcp.py

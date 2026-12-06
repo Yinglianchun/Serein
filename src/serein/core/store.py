@@ -235,6 +235,10 @@ class Store:
         document = self.read(document_id)
         if not document:
             raise KeyError(document_id)
+        return self._surface_state(document_id, document)
+
+    def _surface_state(self, document_id, document):
+        """Use an already read current document within the caller's snapshot."""
         reasons = []
         if document["lifecycle"] != "active":
             reasons.append(document["lifecycle"])
