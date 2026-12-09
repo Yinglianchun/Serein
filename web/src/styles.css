@@ -7614,6 +7614,11 @@ label:has(input:focus-visible) {
 .settings-menu .settings-group__heading { margin-top: 8px; }
 .settings-menu .settings-field { margin-block: 16px; }
 .settings-menu .settings-toggle { padding-block: 16px; }
+.configuration-save-status { position: sticky; top: 0; z-index: 1; color: var(--muted); background: var(--paper, #fff); }
+.settings-menu .context-trim-actions { display: flex; align-items: end; flex-wrap: wrap; margin: 0 0 14px; }
+.settings-menu .context-trim-actions .settings-field { margin: 0; }
+.context-trim-actions input { width: 100%; max-width: 12em; }
+.context-trim-actions button:disabled { opacity: .48; cursor: not-allowed; }
 @media (prefers-reduced-motion: reduce) { .settings-menu > summary::after { transition: none; } }
 
 .pending-materials__notice { padding: 14px 16px; border-left: 3px solid #657a72; background: #f0f4f1; font-size: 13px; line-height: 1.8; }

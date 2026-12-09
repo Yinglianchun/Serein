@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Header, BackgroundTasks, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from ..deployment import read_settings, task_model, chat_models, client_model_id
 from ..chat_context import ClientContext
+from ..chat_trimming import trim_dialogue
 from ..model_runtime import request_for, AnthropicStream, complete, UpstreamError, safe_upstream_http_error
 from ..core.store import digest, encode, Conflict
 from .. import chat_resume
@@ -334,6 +335,16 @@ def routes(settings, services, auth):
                 context.pending_turn_injections[cache_window][snapshot_key]['resume_items'] = resume_items
                 context.pending_turn_injections[cache_window][snapshot_key]['resume_snapshot'] = resume_snapshot
                 context.pending_turn_injections[cache_window][snapshot_key]['recall_observation'] = summary
+        if state['upstream']['context_trim_enabled'] and not resume_snapshot:
+            # Clip only the outgoing view. Archive and continuation matching
+            # continue to use the client's original input.
+            stateless = not native or (
+                not any(key in body for key in ('previous_response_id', 'conversation', 'prompt'))
+                and all(item.get('type', 'message') == 'message' and
+                        item.get('role') in ('system', 'developer', 'user', 'assistant')
+                        for item in native.items))
+            if stateless:
+                body['messages'] = trim_dialogue(body['messages'], state['upstream']['context_keep_turns'])
         if responses:
             prepared = body.pop('messages')
             if 'input' in body or prepared:

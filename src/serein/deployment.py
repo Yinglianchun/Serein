@@ -11,7 +11,8 @@ from .core.store import Store, encode, Conflict, now
 
 DEFAULT_IDENTITY = {'user_name': 'User', 'ai_name': 'AI'}
 DEFAULT_UPSTREAM = {'base_url': '', 'model': '', 'writer_model': '', 'api_key': '',
-                    'writer_enabled': False, 'memory_enabled': False, 'operit_enabled': True}
+                    'writer_enabled': False, 'memory_enabled': False, 'operit_enabled': True,
+                    'context_trim_enabled': False, 'context_keep_turns': 20}
 DEFAULT_FEATURES = {'memos':False, 'persona':False, 'anti_retreat':False, 'window_shadows':False, 'association':False, 'write_context':False, 'relations_auto_accept':False, 'resume':False, 'originals':False, 'favorites':False, 'narrative_tools':False, 'narrative_nightly_organize':False, 'event_to_scene':False, 'current_time':False, 'image_transcription_async':False, 'image_eyes':False}
 DEFAULT_FEATURES.update(dream_read=False, dream_morning=False, memory_candidates=False, pipeline_agent=False)
 DEFAULT_CLOCK = {'timezone':'Asia/Shanghai'}

@@ -36,9 +36,14 @@ export function SettingsPanel({
   const pages = useRef(null);
   const snapTimer = useRef(null);
   const targetPage = useRef(null);
+  function finishConfigurationInput() {
+    const focused=document.activeElement;
+    if(focused?.matches('#settings-content-configuration input[type="number"], #settings-content-configuration textarea'))focused.blur();
+  }
   function showTab(key) {
     const index = tabs.findIndex(([name]) => name === key);
     if (index < 0) return;
+    if(key!=="configuration")finishConfigurationInput();
     setTab(key);
     const element = pages.current;
     if (!element || !open) return;
@@ -91,7 +96,7 @@ export function SettingsPanel({
         }}
       >
         <header className="settings-panel__header">
-          <button type="button" aria-label="返回上一页" onClick={onClose}>
+          <button type="button" aria-label="返回上一页" onClick={()=>{finishConfigurationInput();onClose();}}>
             <ArrowLeft size={19} weight="light" aria-hidden="true" />
           </button>
           <div>
@@ -112,6 +117,7 @@ export function SettingsPanel({
           if (targetPage.current !== null || !open) return;
           const element = event.currentTarget;
           const index = Math.min(tabs.length - 1, Math.max(0, Math.round(element.scrollLeft / Math.max(1, element.clientWidth))));
+          if(tabs[index][0]!=="configuration")finishConfigurationInput();
           setTab(tabs[index][0]);
         }}>
           <div role="tabpanel" id="settings-content-appearance" aria-labelledby="settings-tab-appearance" aria-hidden={tab !== "appearance"} inert={tab !== "appearance"}>

@@ -154,24 +154,25 @@ test('catalog saves tolerate incompatible pipeline fields and preserve pending c
 });
 
 const eventTasks=['image_transcription','track_router','event_curator','event_writer'];
-test('shared model saves preserve cooldown drafts until configuration is saved',async()=>{
-  await withModelSettings(async({app,state,saves,field,type,click})=>{
+test('configuration autosaves only the edited value, retaining drafts on failure',async()=>{
+  await withModelSettings(async({app,state,saves,field,type,rejectNextSave})=>{
     await app.act(async()=>{app.setPage('configuration');});
+    const blur=async label=>app.act(async()=>{
+      field(label).dispatchEvent(new window.FocusEvent('focusout',{bubbles:true}));
+    });
     await type('冷却轮数','9');
-    await app.act(async()=>{app.setPage('models');});
-    await click('保存上游与模型');
-    assert.equal('recall' in saves.at(-1),false);
+    assert.equal(saves.length,0);
+    rejectNextSave();await blur('冷却轮数');
+    assert.equal(state.recall.cooldown_rounds,undefined);
     assert.equal(field('冷却轮数').value,'9');
-    await app.act(async()=>{app.setPage('summary');});
-    await click('保存自动摘要设置');
-    assert.equal('recall' in saves.at(-1),false);
-    assert.equal(field('冷却轮数').value,'9');
-    await app.act(async()=>{app.setPage('configuration');});
-    await click('保存配置');
+    assert.match(document.querySelector('.configuration-save-status').textContent,/未保存/);
+    await type('向量请求并发数','5');await blur('向量请求并发数');
+    assert.equal(saves.length,1);
+    await blur('冷却轮数');
+    assert.deepEqual(saves.at(-1),{expected_version:4,recall:{cooldown_rounds:9}});
     assert.equal(state.recall.cooldown_rounds,9);
-    await click('保存配置');
-    assert.equal('cooldown_rounds' in saves.at(-1).recall,false,'the submitted cooldown draft is cleared');
-    assert.equal(field('冷却轮数').value,'9');
+    assert.equal(field('向量请求并发数').value,'5');
+    assert(![...document.querySelectorAll('button')].some(node=>node.textContent==='保存配置'));
   });
 });
 
@@ -182,58 +183,25 @@ function replacementState() {
     pipeline:{auto_enabled:true,execution_mode:'api',max_prompt_chars:200000,timeout_seconds:600}};
 }
 
-for(const saveButton of ['保存上游与模型','保存自动摘要设置']) {
-  for(const savedEnabled of [true,false]) {
-    test(`${saveButton} preserves an unsaved memory toggle from ${savedEnabled} while the index stays ready`,async()=>{
-      await withModelSettings(async({app,state,saves,field,click})=>{
-        await app.act(async()=>{app.setPage('configuration');});
-        await app.act(async()=>{field('聊天时自动带入记忆').click();});
-        assert.equal(field('聊天时自动带入记忆').checked,!savedEnabled);
-        await app.act(async()=>{app.setPage(saveButton==='保存上游与模型'?'models':'summary');});
-        await click(saveButton);
-        assert.equal('upstream' in saves.at(-1),false,'this save does not submit the memory toggle');
-        assert.equal(state.memory_ready,true);
-        assert.equal(state.upstream.memory_enabled,savedEnabled,'the server retains the previously saved choice');
-        await app.act(async()=>{app.setPage('configuration');});
-        assert.equal(field('聊天时自动带入记忆').disabled,false);
-        assert.equal(field('聊天时自动带入记忆').checked,!savedEnabled,'the local choice survives the cross-page save');
-        await click('保存配置');
-        assert.equal(saves.at(-1).upstream.memory_enabled,!savedEnabled);
-        assert.equal(state.upstream.memory_enabled,!savedEnabled);
-      },{...replacementState(),memory_ready:true,
-        upstream:{memory_enabled:savedEnabled,writer_enabled:false,operit_enabled:false}});
+test('changing a saved embedding only patches its assignment and respects the returned index state',async()=>{
+  const initial=replacementState();
+  initial.memory_ready=true;
+  initial.upstream={memory_enabled:true,writer_enabled:false,operit_enabled:false};
+  initial.upstreams[0].models.push({id:'unprepared-embedding',upstream_model:'unprepared-embedding'});
+  await withModelSettings(async({app,state,saves,field})=>{
+    await app.act(async()=>{app.setPage('configuration');});
+    await app.act(async()=>{
+      const select=document.querySelector('#task-model-embedding');select.value='unprepared-embedding';
+      select.dispatchEvent(new Event('change',{bubbles:true}));
     });
-  }
+    assert.deepEqual(saves[0],{expected_version:4,assignments:{embedding:'unprepared-embedding'}});
+    assert.equal(state.memory_ready,false);
+    assert.equal(field('聊天时自动带入记忆').disabled,true);
+    assert.equal(field('聊天时自动带入记忆').checked,false);
+  },initial);
+});
 
-  test(`${saveButton} disables memory after a replacement embedding invalidates the index`,async()=>{
-    const initial=replacementState();
-    initial.memory_ready=true;
-    initial.upstream={memory_enabled:false,writer_enabled:false,operit_enabled:false};
-    initial.upstreams[0].models.push({id:'unprepared-embedding',upstream_model:'unprepared-embedding'});
-    await withModelSettings(async({app,state,saves,field,click})=>{
-      await app.act(async()=>{app.setPage('configuration');});
-      await app.act(async()=>{field('聊天时自动带入记忆').click();});
-      assert.equal(field('聊天时自动带入记忆').checked,true,'there is a pending enable choice');
-      await app.act(async()=>{
-        const select=document.querySelector('#task-model-embedding');select.value='unprepared-embedding';
-        select.dispatchEvent(new Event('change',{bubbles:true}));
-      });
-      await app.act(async()=>{app.setPage(saveButton==='保存上游与模型'?'models':'summary');});
-      await click(saveButton);
-      assert.equal(saves.at(-1).assignments.embedding,'unprepared-embedding');
-      assert.equal('upstream' in saves.at(-1),false);
-      assert.equal(state.memory_ready,false);
-      assert.equal(state.upstream.memory_enabled,false);
-      await app.act(async()=>{app.setPage('configuration');});
-      assert.equal(field('聊天时自动带入记忆').disabled,true);
-      assert.equal(field('聊天时自动带入记忆').checked,false,'the unprepared embedding overrides the local enable choice');
-      await click('保存配置');
-      assert.equal(saves.at(-1).upstream.memory_enabled,false,'later saves cannot re-enable memory before preparation');
-    },initial);
-  });
-}
-
-for(const saveButton of ['保存上游与模型','保存配置','保存自动摘要设置']) {
+for(const saveButton of ['保存上游与模型','保存自动摘要设置']) {
   test(`${saveButton} replaces a removed model and every task assignment in one request`,async()=>{
     await withModelSettings(async({app,state,saves,click})=>{
       const change=async(select,value)=>app.act(async()=>{select.value=value;select.dispatchEvent(new Event('change',{bubbles:true}));});
@@ -248,7 +216,7 @@ for(const saveButton of ['保存上游与模型','保存配置','保存自动摘
       // Select the replacement before removing the old model; dirty summary choices must not be resurrected.
       for(const role of roles)await change(document.querySelector(`#task-model-${role}`),newId);
       await click('移除此模型');
-      await app.act(async()=>{app.setPage(saveButton==='保存自动摘要设置'?'summary':saveButton==='保存配置'?'configuration':'models');});
+      await app.act(async()=>{app.setPage(saveButton==='保存自动摘要设置'?'summary':'models');});
       await click(saveButton);
       assert.equal(saves.length,1);
       assert.equal(state.settings_version,5,'the combined request must pass catalog and API-stage validation');

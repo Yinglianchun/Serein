@@ -40,6 +40,8 @@ class UpstreamPatch(BaseModel):
     writer_enabled: bool | None = None
     memory_enabled: bool | None = None
     operit_enabled: bool | None = None
+    context_trim_enabled: bool | None = Field(default=None, strict=True)
+    context_keep_turns: int | None = Field(default=None, strict=True, ge=1, le=200)
     _endpoint = field_validator('base_url')(api_base)
 
 
