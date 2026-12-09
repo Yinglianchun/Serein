@@ -3,9 +3,6 @@ export function RecallThresholdSettings({config,draft,setDraft,candidateDraft,se
   const bodyValue=candidateDraft.body_candidate_threshold??config.recall?.body_candidate_threshold??0.50;
   const cueValue=candidateDraft.cue_candidate_threshold??config.recall?.cue_candidate_threshold??0.55;
   const poolValue=candidateDraft.direct_pool_limit??config.recall?.direct_pool_limit??20;
-  const values=[value,bodyValue,cueValue];
-  const valid=values.every(item=>item!==''&&Number.isFinite(Number(item))&&Number(item)>=0&&Number(item)<=1)&&
-    poolValue!==''&&Number.isInteger(Number(poolValue))&&Number(poolValue)>=6&&Number(poolValue)<=100;
   return <section className="settings-group" aria-labelledby="settings-recall-threshold-title">
     <div className="settings-group__heading"><h3 id="settings-recall-threshold-title">召回门槛</h3><p>候选门槛控制哪些弱候选值得交给重排；最终门槛决定重排后是否允许带入。分数不代表正确率。</p></div>
     <label className="settings-field"><span>候选池上限（默认 20 条）</span>
@@ -24,8 +21,8 @@ export function RecallThresholdSettings({config,draft,setDraft,candidateDraft,se
       <input type="number" min="0" max="1" step="0.01" value={value} disabled={disabled} onChange={event=>setDraft(event.target.value)} onBlur={event=>onSaveField('direct_threshold',event.target,0.65)}/></label>
     <p className="model-connection-help">关键词与带回忆意图的完整实体名也可提名候选。所有候选仍需通过最终重排；路由、主域和冷却照常执行。保存后下一轮生效，无需重建向量。</p>
     <div className="settings-actions threshold-actions">
-      <button type="button" disabled={disabled||!valid} onClick={()=>{
-        window.dispatchEvent(new CustomEvent('serein:open-recall-simulation',{detail:{threshold:Number(value)}}));
+      <button type="button" disabled={disabled} onClick={()=>{
+        window.dispatchEvent(new CustomEvent('serein:open-recall-simulation'));
         window.location.hash='#basement';
       }}>去召回模拟试调</button>
     </div>

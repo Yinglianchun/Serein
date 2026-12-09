@@ -257,7 +257,7 @@ const typedAdmissionReasonLabels = {
   defer_to_exact_evidence: "本轮应继续下钻精确证据",
 };
 
-function RecallSimulator({thresholdTrial,onClearThresholdTrial}) {
+function RecallSimulator() {
   const [query, setQuery] = useState("");
   const [resultScope, setResultScope] = useState(null);
   const [status, setStatus] = useState("idle");
@@ -265,28 +265,27 @@ function RecallSimulator({thresholdTrial,onClearThresholdTrial}) {
   const [error, setError] = useState("");
   const requestSequence=useRef(0);
   const [comparison,setComparison]=useState(null);
-  const [trialThreshold,setTrialThreshold]=useState(null);
+  const [trialDraft,setTrialDraft]=useState('');
+  const trialThreshold=trialDraft===''?null:Number(trialDraft);
+  const validTrial=trialThreshold===null||(Number.isFinite(trialThreshold)&&trialThreshold>=0&&trialThreshold<=1);
   const [savedThreshold,setSavedThreshold]=useState(null);
   const [thresholdStatus,setThresholdStatus]=useState('');
   const [savingThreshold,setSavingThreshold]=useState(false);
   useEffect(()=>{
-    requestSequence.current+=1;
-    setTrialThreshold(thresholdTrial?.threshold ?? null);
-    if(thresholdTrial){setResult(null);setComparison(null);setStatus('idle');setThresholdStatus('');}
     let active=true;
     const settingsSaved=event=>setSavedThreshold(event.detail.recall?.direct_threshold ?? 0.65);
     window.addEventListener('serein:settings-saved',settingsSaved);
     instanceSettings().then(value=>{if(active)setSavedThreshold(value.recall?.direct_threshold ?? 0.65);})
       .catch(()=>{if(active)setSavedThreshold(null);});
     return()=>{active=false;window.removeEventListener('serein:settings-saved',settingsSaved);};
-  },[thresholdTrial]);
+  },[]);
   async function saveTrialThreshold(){
-    if(trialThreshold===null)return;
+    if(!validTrial||trialThreshold===null||trialThreshold===savedThreshold||savedThreshold===null||savingThreshold||status==='loading')return;
     setSavingThreshold(true);setThresholdStatus('');
     try{
       const current=await instanceSettings();
       const saved=await instanceSettings({expected_version:current.settings_version,recall:{direct_threshold:trialThreshold}});
-      setSavedThreshold(saved.recall.direct_threshold);setTrialThreshold(null);onClearThresholdTrial();
+      setSavedThreshold(saved.recall.direct_threshold);setTrialDraft('');
       setThresholdStatus('阈值已保存，后续聊天使用此值。');
     }catch(error){setThresholdStatus(error.message);}
     finally{setSavingThreshold(false);}
@@ -300,7 +299,7 @@ function RecallSimulator({thresholdTrial,onClearThresholdTrial}) {
   const runSimulation = async (event) => {
     event?.preventDefault();
     const text = query.trim();
-    if (!text || status === "loading" || savedThreshold===null) return;
+    if (!text || !validTrial || savingThreshold || status === "loading" || savedThreshold===null) return;
     const sequence=++requestSequence.current;
     setStatus("loading");
     setError("");
@@ -317,7 +316,8 @@ function RecallSimulator({thresholdTrial,onClearThresholdTrial}) {
       return payload;
     };
     try {
-      const [savedRun,trialRun]=await Promise.allSettled([requestAt(savedValue),requestAt(trialValue)]);
+      const baseline=requestAt(savedValue);
+      const [savedRun,trialRun]=await Promise.allSettled([baseline,savedValue===trialValue?baseline:requestAt(trialValue)]);
       if(sequence!==requestSequence.current)return;
       setComparison({saved:{threshold:savedValue,result:savedRun.status==='fulfilled'?savedRun.value:null,error:savedRun.status==='rejected'?savedRun.reason?.message:''},
         trial:{threshold:trialValue,label:trialThreshold===null?'默认':'试调',result:trialRun.status==='fulfilled'?trialRun.value:null,error:trialRun.status==='rejected'?trialRun.reason?.message:''}});
@@ -446,9 +446,13 @@ function RecallSimulator({thresholdTrial,onClearThresholdTrial}) {
       </header>
 
       <div className="recall-threshold-bar">
-        <p>每次运行两档对照：已保存 {savedThreshold??'…'} · {trialThreshold===null?'默认':'试调'} {trialThreshold??0.65}。试调不会更改配置。</p>
+        <label className="settings-field">试调阈值
+          <input type="number" min="0" max="1" step="0.01" placeholder="0.65" value={trialDraft}
+            disabled={savingThreshold||status==='loading'} onChange={event=>{setTrialDraft(event.target.value);setThresholdStatus('');}}/>
+        </label>
+        <p>每次运行两档对照：已保存 {savedThreshold??'…'} · {trialThreshold===null?'默认':'试调'} {validTrial?(trialThreshold??0.65):'无效'}。试调不会更改配置。{validTrial&&savedThreshold===(trialThreshold??0.65)?'两档相同，只查询一次。':''}</p>
         <div className="settings-actions threshold-actions">
-          <button type="button" disabled={trialThreshold===null||trialThreshold===savedThreshold||savedThreshold===null||savingThreshold||status==='loading'} onClick={saveTrialThreshold}>保存此阈值</button>
+          <button type="button" disabled={!validTrial||trialThreshold===null||trialThreshold===savedThreshold||savedThreshold===null||savingThreshold||status==='loading'} onClick={saveTrialThreshold}>保存此阈值</button>
           <button type="button" onClick={()=>{
             window.location.hash='#settings';
             window.dispatchEvent(new CustomEvent('serein:open-settings-tab',{detail:'configuration'}));
@@ -475,7 +479,7 @@ function RecallSimulator({thresholdTrial,onClearThresholdTrial}) {
               <button type="button" key={example} onClick={() => setQuery(example)}>{example}</button>
             ))}
           </div>
-          <button className="basement-primary-action" type="submit" disabled={!query.trim() || status === "loading" || savedThreshold===null}>
+          <button className="basement-primary-action" type="submit" disabled={!query.trim() || !validTrial || savingThreshold || status === "loading" || savedThreshold===null}>
             {status === "loading" ? <ArrowClockwise size={17} className="is-spinning" aria-hidden="true" /> : <Flask size={17} aria-hidden="true" />}
             {status === "loading" ? "正在跑两档" : "运行两档对照"}
           </button>
@@ -1641,13 +1645,8 @@ function RouteExampleEditor() {
 
 export function BasementPage() {
   const [activeTool, setActiveTool] = useState("recall");
-  const [thresholdTrial,setThresholdTrial]=useState(null);
   useEffect(()=>{
-    const openSimulation=event=>{
-      const value=event.detail?.threshold;
-      if(typeof value!=='number'||!Number.isFinite(value)||value<0||value>1)return;
-      setThresholdTrial({threshold:value});setActiveTool('recall');
-    };
+    const openSimulation=()=>setActiveTool('recall');
     window.addEventListener('serein:open-recall-simulation',openSimulation);
     return()=>window.removeEventListener('serein:open-recall-simulation',openSimulation);
   },[]);
@@ -1695,7 +1694,7 @@ export function BasementPage() {
         </aside>
 
         {activeTool === "recall"
-          ? <RecallSimulator thresholdTrial={thresholdTrial} onClearThresholdTrial={()=>setThresholdTrial(null)} />
+          ? <RecallSimulator />
           : activeTool === "observations"
             ? <BasementRecallObservation />
             : activeTool === "domains"

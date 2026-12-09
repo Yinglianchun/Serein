@@ -616,6 +616,7 @@
   "tests/test_index_throughput.py",
   "scripts/benchmark_memory_jobs.py",
   "web/tests/index-throughput.dom.mjs",
+  "web/tests/recall-trial.test.mjs",
   "src/serein/api/pipeline_progress.py",
   "src/serein/extensions/pipeline_progress.py",
   "tests/test_pipeline_progress.py",
