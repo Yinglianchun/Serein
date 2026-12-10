@@ -2,9 +2,10 @@
 
 from fastapi import APIRouter,HTTPException
 import asyncio
-from ..compat.publication import publication_config, publication_configured, published_policy
+from pathlib import Path
+from ..compat.publication import publication_config, publication_configured, published_policy, prepared_route_editor
 from ..compat.germany.domain_policy import DomainRecallPolicy
-from ..configured_models import effective_settings
+from ..configured_models import effective_settings, EmbeddingPreparationRequired
 
 
 def routes(settings,auth):
@@ -15,10 +16,28 @@ def routes(settings,auth):
     def routes_store():
         # Settings may select/prepare a model after startup. Do not open a stale
         # or unprepared embedding index while registering HTTP endpoints.
-        return published_policy(effective_settings(settings))[0]
+        try:
+            effective=effective_settings(settings)
+            route_config=publication_config(effective)['gateway']['semantic_recall_router']
+            # Explicit legacy seeds and active publications remain authoritative.
+            if (route_config.get('routes_path') or route_config.get('index_path')
+                    or (Path(route_config['publish_dir'])/'active.json').exists()):
+                return published_policy(effective)[0], None, None
+            if effective.index != settings.index:
+                router=published_policy(effective)[0]
+                try:
+                    snapshot,policy=prepared_route_editor(effective,router)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise HTTPException(409,'route_prepared_index_invalid') from exc
+                return router,snapshot,policy
+        except (EmbeddingPreparationRequired, FileNotFoundError):
+            pass
+        raise HTTPException(404,'route_dataset_unavailable')
 
     @router.get('/api/semantic-recall/routes')
-    def read_routes():return routes_store().dataset_payload()
+    def read_routes():
+        router,snapshot,_=routes_store()
+        return snapshot if snapshot is not None else router.dataset_payload()
 
     if publication_configured(settings,'domain_recall_policy'):
         @router.get('/api/semantic-recall/domain-policies')
@@ -28,8 +47,10 @@ def routes(settings,auth):
     async def publish_routes(body:dict):
         try:
             async with publish_lock:
-                return await routes_store().publish_dataset(routes=body.get('routes'),
-                    expected_dataset_version=int(body['expected_dataset_version']),confirmation=str(body.get('confirm') or ''))
+                router,snapshot,policy=routes_store()
+                return await router.publish_dataset(routes=body.get('routes'),
+                    expected_dataset_version=int(body['expected_dataset_version']),confirmation=str(body.get('confirm') or ''),
+                    prepared_snapshot=snapshot,prepared_policy=policy)
         except (KeyError,TypeError,ValueError) as exc:
             raise HTTPException(409 if str(exc).startswith('route_publish_version_conflict:') else 400,str(exc)) from exc
 

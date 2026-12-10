@@ -146,6 +146,7 @@ def load_route_source(path: Path) -> dict[str, Any]:
         "schema_version": ROUTE_SOURCE_SCHEMA_VERSION,
         "dataset_version": int(raw.get("dataset_version") or 1),
         "routes": normalized_routes,
+        **({"prepared_policy": raw["prepared_policy"]} if "prepared_policy" in raw else {}),
     }
 
 
@@ -243,6 +244,10 @@ async def build_route_index(
         "schema_version": ROUTE_INDEX_SCHEMA_VERSION,
         "dataset_version": source["dataset_version"],
         "source_sha256": _source_sha256(source_path),
+        **({
+            "prepared_policy": source["prepared_policy"],
+            "prepared_profile": embedding_engine.client.profile,
+        } if "prepared_policy" in source else {}),
         "embedding": {
             **_embedding_profile(embedding_engine),
             "dimension": next(iter(dimensions)),
@@ -525,6 +530,12 @@ class SemanticRecallRouter:
         dimension = int(profile.get("dimension") or 0)
         if dimension <= 0:
             return "route_index_dimension_invalid"
+        if "prepared_policy" in source:
+            client = self.embedding_engine.client
+            if (raw.get("prepared_profile") != client.profile or dimension != client.dimension):
+                return "route_index_prepared_profile_mismatch"
+            if raw.get("prepared_policy") != source["prepared_policy"]:
+                return "route_index_prepared_policy_mismatch"
         routes = raw.get("routes")
         if not isinstance(routes, list) or not routes:
             return "route_index_routes_missing"
@@ -637,17 +648,26 @@ class SemanticRecallRouter:
         expected_dataset_version: int,
         confirmation: str,
         concurrency: int = 3,
+        prepared_snapshot: dict[str, Any] | None = None,
+        prepared_policy: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if confirmation != ROUTE_PUBLISH_CONFIRMATION:
             raise ValueError("route_publish_confirmation_required")
         async with self._publish_lock:
-            current = self.dataset_payload()
+            if prepared_snapshot is not None and not self.active_manifest_path.exists():
+                current = prepared_snapshot
+            else:
+                current = self.dataset_payload()
+                source_path, _, _, _ = self._active_paths()
+                prepared_policy = load_route_source(source_path).get("prepared_policy")
             current_version = int(current["dataset_version"])
             if int(expected_dataset_version) != current_version:
                 raise ValueError(f"route_publish_version_conflict:{current_version}")
 
             next_version = current_version + 1
             source_payload = self._published_source_payload(routes, next_version)
+            if prepared_policy is not None:
+                source_payload["prepared_policy"] = prepared_policy
             self.publish_dir.mkdir(parents=True, exist_ok=True)
             staging_name = f".staging-{uuid4().hex}"
             staging_dir = self.publish_dir / staging_name

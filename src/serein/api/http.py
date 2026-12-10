@@ -220,10 +220,8 @@ def create_app(settings, *, token: str, live: bool=False, token_file: Path | Non
         app.include_router(history_routes(settings, auth))
         from .relations import routes as relation_routes
         app.include_router(relation_routes(settings, auth))
-        from ..compat.publication import publication_configured
-        if any(publication_configured(settings,kind) for kind in ('semantic_recall_router','domain_recall_policy')):
-            from .publication import routes as publication_routes
-            app.include_router(publication_routes(settings,auth))
+        from .publication import routes as publication_routes
+        app.include_router(publication_routes(settings,auth))
 
         @app.exception_handler(DiaryNotFoundError)
         async def diary_not_found(_request, _exc):

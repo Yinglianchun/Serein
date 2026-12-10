@@ -1026,3 +1026,64 @@ def test_chat_entrypoint_missing_reasoning_no_longer_becomes_upstream_502(deploy
     assert response.json()['detail']['upstream_status']==400
     assert 'synthetic missing reasoning_content' not in response.text
     assert 'reasoning_content' not in captured[-1]['messages'][1]
+
+
+def test_prepared_route_editor_after_startup(deployment, monkeypatch):
+    from serein.compat.publication import recall_policy_data
+    from serein.configured_models import effective_settings
+
+    settings, client = deployment
+    endpoint = '/api/semantic-recall/routes'
+    assert client.get(endpoint).status_code == 404
+    assert configure(client).is_success
+    assert client.patch('/v1/settings', json={
+        'assignments': {'embedding': 'model-a', 'reranker': 'model-a'}}).is_success
+
+    original = httpx.Client
+    calls = []
+    def embed(request):
+        calls.append(request.url.path)
+        inputs = json.loads(request.content)['input']
+        return httpx.Response(200, json={'model': 'synthetic-model', 'data': [
+            {'index': i, 'embedding': [1., 0., 0., 0.]}
+            for i in range(len(inputs) if isinstance(inputs, list) else 1)]})
+
+    monkeypatch.setattr(httpx, 'Client',
+        lambda **options: original(transport=httpx.MockTransport(embed), **options))
+    assert client.post('/v1/settings/prepare-memory').is_success
+    effective = effective_settings(settings)
+    prepared_path = Path(effective.recall['routing_file'])
+    original_routes = prepared_path.read_bytes()
+    calls.clear()
+    prepared_path.write_text('{', 'utf-8')
+    assert client.get(endpoint).status_code == 409
+    assert not calls
+    prepared_path.write_bytes(original_routes)
+    response = client.get(endpoint)
+    assert response.is_success, response.text
+    data = response.json()
+    assert data['source_kind'] == 'prepared'
+    assert data['index_ready'] and data['boundary_index_ready']
+    assert {'typical', 'boundary'} == {u['role'] for r in data['routes'] for u in r['utterances']}
+    assert all('{ai_name}' not in u['text'] for r in data['routes'] for u in r['utterances'])
+    assert not calls and not list(settings.database.parent.rglob('active.json'))
+    assert recall_policy_data(effective)[0] is None
+
+    routes = data['routes']
+    routes[1]['threshold'] = .71
+    publish = {'routes': routes, 'expected_dataset_version': data['dataset_version']}
+    assert client.post(endpoint + '/publish', json=publish).status_code == 400
+    assert not calls and not list(settings.database.parent.rglob('active.json'))
+    publish['confirm'] = 'PUBLISH_SEMANTIC_ROUTES'
+    response = client.post(endpoint + '/publish', json=publish)
+    assert response.is_success, response.text
+    assert calls
+    assert response.json()['dataset_version'] == data['dataset_version'] + 1
+    assert client.get(endpoint).json()['source_kind'] == 'published'
+    assert client.post(endpoint + '/publish', json=publish).status_code == 409
+    publish['expected_dataset_version'] += 1
+    assert client.post(endpoint + '/publish', json=publish).is_success
+    published, _ = recall_policy_data(effective_settings(settings))
+    assert published['policy'] == json.loads(original_routes)['policy']
+    assert published['routes'][0]['threshold'] == .71
+    assert prepared_path.read_bytes() == original_routes

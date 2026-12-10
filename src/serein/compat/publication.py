@@ -1,9 +1,13 @@
 """Preserve Germany's versioned route/domain publication contracts."""
 
 import asyncio
+import json
 from pathlib import Path
 
 from ..adapters.embedding import EmbeddingClient
+from ..deployment import identity
+from ..recall.routing import validate_routes
+from ..semantic_setup import render_example
 from .background import germany_config
 from .germany.semantic_router import SemanticRecallRouter
 from .germany.domain_policy import DomainRecallPolicy
@@ -46,6 +50,35 @@ def published_policy(settings):
     return SemanticRecallRouter(config,RouteEmbedding(settings)),DomainRecallPolicy(config)
 
 
+def prepared_route_editor(settings,router):
+    """Expose bundled authored examples without writing or re-embedding on read."""
+    prepared=json.loads(Path(settings.recall['routing_file']).read_text('utf-8'))
+    client=router.embedding_engine.client
+    validate_routes(prepared,client.profile,client.dimension)
+    source=json.loads((Path(__file__).parents[1]/'resources'/'route-examples.json').read_text('utf-8'))
+    enabled=[row for row in source['routes'] if row.get('enabled',True)]
+    boundaries=source.get('boundaries',[])
+    if (prepared['generation']!=source['generation']
+            or [(row['name'],row['action'],row['threshold'],len(row['vectors'])) for row in prepared['routes']]
+            != [(row['name'],row['action'],row.get('threshold'),len(row['examples'])) for row in enabled]
+            or [row['action'] for row in prepared['boundaries']]!=[row['action'] for row in boundaries]):
+        raise ValueError('route_prepared_examples_mismatch')
+
+    names=identity(settings.database)
+    def utterance(text,role):
+        return {'text':render_example(text,names),'role':role,'origin':'import',
+                'source':'seed','status':'published'}
+    routes=[{key:row[key] for key in ('name','label','action','enabled','threshold')} |
+            {'utterances':[utterance(text,'typical') for text in row['examples']]
+                + [utterance(item['text'],'boundary') for item in boundaries if item['route']==row['name']]}
+            for row in source['routes']]
+    return {'ok':True,'schema_version':1,'dataset_version':1,
+            'deployment_state':'production','source_kind':'prepared',
+            'routes':routes,'embedding':{**client.profile,'dimension':client.dimension},
+            'index_ready':True,'index_error':'','boundary_index_ready':True,
+            'boundary_example_count':len(boundaries),'indexed_boundary_example_count':len(boundaries)}, prepared['policy']
+
+
 def recall_policy_data(settings):
     """Unpublished public installs keep prepared routes and saved domain choices.
 
@@ -71,7 +104,7 @@ def route_data(router):
     payload=router.dataset_payload()
     return {'format':'serein-query-routes-v1','profile':router.embedding_engine.client.profile,
         'dimension':index['embedding']['dimension'],'generation':str(payload['dataset_version']),
-        'policy':{key:getattr(router,key) for key in ('min_score','min_margin','aggregation_top_k',
+        'policy':index.get('prepared_policy') or {key:getattr(router,key) for key in ('min_score','min_margin','aggregation_top_k',
             'boundary_veto_enabled','boundary_veto_min_score','boundary_veto_max_deficit')},
         'routes':[{'name':row['name'],'action':row['action'],'threshold':row['threshold'],
             'vectors':[item['embedding'] for item in row['utterances']]} for row in index['routes']],
