@@ -117,8 +117,23 @@ test('refresh failure preserves successful coverage receipt', async () => {
 test('component wires summaries and clears stale readiness during preparation', async () => {
   const source = await readFile(new URL('../src/components/ModelSettings.jsx', import.meta.url), 'utf8');
   assert.match(source, /memoryAvailabilitySummary\(config\)/);
-  assert.match(source, /prepareMemoryIndex\(\{loadSettings:instanceSettings\}\)/);
+  assert.match(source, /prepareMemoryIndex\(\{loadSettings:instanceSettings,reuseExistingVectors\}\)/);
   assert.match(source, /setConfig\(current=>\(\{\.\.\.current,memory_ready:false\}\)\)/);
   assert.match(source, /if\(result.config\)setConfig\(result.config\)/);
   assert.doesNotMatch(source, /记忆检索已准备好|检索已就绪。/);
+});
+
+test('compatible cache reuse is opt-in and reports only actual copies', async () => {
+  const result = await prepareMemoryIndex({
+    reuseExistingVectors: true,
+    fetchImpl: async (_url, options) => {
+      assert.deepEqual(JSON.parse(options.body), {reuse_existing_vectors: true});
+      return {ok: true, json: async () => ({...receipt(),
+        vector_reuse: {source_found: true, whole: 4, passages: 2}})};
+    },
+    loadSettings: async () => ({}),
+  });
+  assert.match(result.message, /复用：整篇 4 条、分段 2 段/);
+  assert.match(memoryPreparationSummary({...receipt(), vector_reuse: {source_found: false}}),
+    /未找到兼容的旧索引/);
 });

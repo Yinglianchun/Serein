@@ -42,11 +42,25 @@
 
 设置的「聊天客户端接入」中可以复制两个 Base URL。OpenAI 兼容客户端用 `https://你的域名/v1`；Anthropic Messages 客户端用 `https://你的域名/anthropic`（完整请求路径 `POST /anthropic/v1/messages`）。两种入口使用同一 Gateway Key；Anthropic 客户端用 `x-api-key` 发送。选择配置为 Anthropic Messages 的上游模型，才能使用新入口；网关保留原生消息块和流式事件。手动请求 `POST /v1/messages` 也可使用。它与 OpenAI 到 Anthropic 的思考参数转换是两回事。
 
+**OpenAI reasoning_effort 到手动 thinking（可选）**
+
+在「模型 → 对应上游模型 → 推理强度转换」中，默认选择「不转换」。仅当确认该上游模型支持 Anthropic manual extended thinking 时，才为该模型选择 Manual thinking。模板或 API 的每模型字段是 `reasoning_effort_conversion: manual`，关闭为字符串 `"off"`（YAML 中须加引号）；旧模型未配置时也保持关闭。不根据模型名或代理别名推断支持能力。
+
+此选项仅作用于 `POST /v1/chat/completions` 到 Anthropic 上游的请求。`reasoning_effort` 的 `low`、`medium`、`high` 分别映射到 `thinking: {type: enabled, budget_tokens: 1024/4096/8192}`，这是 Serein 的固定预算策略，不是提供商的换算比例。预算须低于最终请求的 `max_tokens`；不自动增大输出上限，不缩放预算。未提供上限时沿用原有 1024 默认值，因此跳过推断。
+
+显式传入的 `thinking`（包括 disabled）优先并保持原样。未知档位、预算不足、强制工具调用、assistant 预填充以及不兼容的采样参数会跳过推断，服务端日志记录固定原因码，不改动其余参数。手动 thinking 仅兼容 temperature 留空或 1、top_p 留空或 0.95–1，以及未设置 top_k；转换仍沿用已有的参数转发规则。
+
+原生 `/anthropic/v1/messages`（以及 `/v1/messages`）、Responses、非 Anthropic 上游、Writer 与其他后台任务不使用此映射。此选项不提供 adaptive thinking；需要 adaptive 的客户端应使用原生 Anthropic 入口及其 `output_config.effort`。
+
+预算与兼容性依据 [Anthropic extended thinking 文档](https://platform.claude.com/docs/en/build-with-claude/extended-thinking) 和 [thinking 限制](https://platform.claude.com/docs/en/build-with-claude/thinking)。不同模型和代理能力由使用者确认；有些新模型只支持 adaptive，不能选择 manual。
+
 OpenCode Go 的 Chat Completions Base URL 为 `https://opencode.ai/inference/go/openai/v1`。可在该上游启用「发送 OpenCode Go 会话标识」，模板字段为 `opencode_go_session: true`。客户端给出稳定窗口标识时，Serein 才会向 Go 发送对应的 `x-opencode-session`。
 Embedding 使用 `/embeddings`，Reranker 默认使用 Base URL + `/rerank`。若提供商使用其他路径（如百炼 OpenAI 兼容的 `/compatible-api/v1/reranks`），在「模型 → 上游与模型 → 对应模型 → 向量与重排选项」填该模型的 **Reranker 完整地址**（配置字段 `reranker_endpoint`）。地址须与上游 Base URL 使用相同协议、域名和端口，并包含接口路径；不同上游请单独建连接。留空恢复默认，不影响该上游的其他模型、模型发现或 Embedding。
 更换 embedding 后，先保存，再点击“建立 / 补齐检索索引”。它会探测维度，生成完整公开路由例句和正文（开启长文分段时还包括 passages）
 向量，同时建立实体与 Arc 范围索引，为新模型创建独立可重建索引。成功后再开启“聊天时自动带入记忆”。
 从旧版少量路由例句升级后，需要重新准备一次；实体与 Arc 不需要另填配置文件。见 [召回说明](recall.md)。
+
+如果只是切换到同一上游模型的另一个 Serein 别名，可在准备前开启「本次准备时复用兼容的旧向量」。旧别名须仍在模型列表里，且上游、模型号、向量输入设置和实际维度一致。只复制正文和分段没有变化的向量到新索引，旧索引不变，缺失向量和路由例句照常生成。不同模型即使维度相同也不会混用，找不到兼容索引时会正常生成；上游如果用同一个模型号悄悄换了版本，旧向量可能影响召回准确率。本选项默认关闭，仅对本次点击有效。
 
 **什么时候按“建立 / 补齐检索索引”：** 首次配置、更换 Embedding，或页面提示规则资源需要重新准备时使用。等配置页显示“已保存”，按钮读取已保存的模型和 Passage 设置；日常新增、修改记忆由后台处理，不用每次按。首次给旧记忆开启 Passage 或确认存在历史缺失向量时，也可显式运行补齐。
 

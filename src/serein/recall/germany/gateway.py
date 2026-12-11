@@ -17,6 +17,8 @@ IDENTITY_NAME_INTENT_MARKERS = query_intent_terms('identity_name.intent_markers'
 IDENTITY_NAME_EVENT_MARKERS = query_intent_terms('identity_name.event_markers')
 DATE_RECALL_CHAT_MARKERS = query_intent_terms('date_recall.chat_markers')
 
+RECALL_READ_EVIDENCE_TIP = '需要消息原文时，用 read_memory(identifier=Event或Scene记忆ID, with_evidence=True)。'
+
 class GatewayService:
 
     def _query_has_identity_name_intent(self, query: str) -> bool:
@@ -177,7 +179,15 @@ class GatewayService:
 
     @staticmethod
     def _hook_recall_how_to_apply() -> str:
-        return '[仅你可见]这是过去的你写下的经历，相关才提及，不要复述。 Use only if directly helpful; ignore if irrelevant or conflicting. Do not mechanically repeat or mention retrieval. 需要绑定原文时，用 read_memory(identifier=Event或Scene记忆ID, with_evidence=True) 一次读取正文及全部当前有效证据。'
+        return '[仅你可见]这是过去的你写下的经历，相关才提及，不要复述。 Use only if directly helpful; ignore if irrelevant or conflicting. Do not mechanically repeat or mention retrieval. ' + RECALL_READ_EVIDENCE_TIP
+
+    @staticmethod
+    def _related_memory_section(cards: list[dict[str, Any]]) -> str:
+        rows = [
+            f"- {link['id']} · {' '.join(link['title'].split())}"
+            for card in cards for link in card.get('related_memories', ())
+        ]
+        return '\n'.join(['可能相关的记忆：', *rows]) if rows else ''
 
     @staticmethod
     def _render_hook_recall_additional_context(cards: list[dict[str, Any]]) -> str:
@@ -199,6 +209,8 @@ class GatewayService:
                 parts.append('text: |')
                 parts.extend((f'  {line}' for line in text.splitlines()))
             parts.append('[/memory_card]')
+        if section := GatewayService._related_memory_section(cards):
+            parts.extend(('', section))
         return '\n'.join(parts).strip()
 
     @staticmethod

@@ -418,6 +418,9 @@ def test_association_api_toggle_is_persistent_live_and_independent(legacy,monkey
     assert enabled['candidate_policy']['pool_limit']==21
     assert enabled['candidate_policy']['association_enabled'] is True
     assert enabled['selected_refs']==before['selected_refs']  # No reserved final slot.
+    origin = next(card for card in enabled['cards'] if card['id'] == 'scene:s0')
+    assert [link['id'] for link in origin['related_memories']] == ['scene:neighbor']
+    assert 'scene:neighbor' not in enabled['selected_refs']
 
     client.patch('/v1/settings',json={'features':{'association':False,'relations_auto_accept':True}}).raise_for_status()
     disabled=engine.run('手机维修',method='semantic',min_cosine=.5)

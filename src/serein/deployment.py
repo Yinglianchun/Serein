@@ -97,7 +97,7 @@ def reranker_url(model):
 def grouped_upstreams(state):
     """Present legacy connections in the same editor without losing credentials."""
     groups = deepcopy(state['upstreams'])
-    route_keys = ('id','label','dimension','query_instruction','document_instruction','tokenizer','reasoning_content_compat','reranker_endpoint')
+    route_keys = ('id','label','dimension','query_instruction','document_instruction','tokenizer','reasoning_content_compat','reasoning_effort_conversion','reranker_endpoint')
     for model in state['models']:
         connection = {key:value for key,value in model.items() if key not in (*route_keys,'model')}
         group = next((item for item in groups if all(item.get(key, '') == connection.get(key, '')
@@ -237,6 +237,8 @@ def save_settings(database, changes):
                 reranker_url(item)
         if any(item.get('reasoning_content_compat', 'auto') not in ('auto', 'on', 'off') for item in catalog):
             raise ValueError('Unknown reasoning content compatibility policy')
+        if any(item.get('reasoning_effort_conversion', 'off') not in ('off', 'manual') for item in catalog):
+            raise ValueError('Unknown reasoning effort conversion mode')
         known = {item['id'] for item in catalog}
         if len(known) != len(catalog):
             raise ValueError('模型内部 ID 重复。不同上游使用同一模型时，请分别设置不同的 id，upstream_model 保留提供方的模型号。')

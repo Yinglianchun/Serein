@@ -267,6 +267,8 @@ def routes(settings, services, auth):
         upstream_session = {'go_session_id': explicit_window} if model.get('opencode_go_session') else {}
         if responses:
             upstream_session['responses'] = True
+        elif not anthropic:
+            upstream_session['map_reasoning_effort'] = True
         cache_contract={'model':{k:v for k,v in model.items() if k!='api_key'}, 'memory':use_memory,
                         'operit':state['upstream']['operit_enabled'], 'identity':state['identity'],
                         'features':state['features'],'assignments':state['assignments'], 'resume':state['resume'],

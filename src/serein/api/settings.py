@@ -1,6 +1,6 @@
 from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Query, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, model_serializer, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator, model_serializer, ValidationError
 from ..deployment import read_settings, save_settings, TASKS, DEFAULT_FEATURES, DEFAULT_RESUME
 from typing import Literal
 from datetime import date
@@ -79,6 +79,7 @@ class TokenizerWindow(BaseModel):
 
 class ModelEntry(ModelConnection):
     reasoning_content_compat: Literal['auto', 'on', 'off'] = 'auto'
+    reasoning_effort_conversion: Literal['off', 'manual'] = 'off'
     id: str = Field(min_length=1, max_length=100)
     label: str = Field(min_length=1, max_length=100)
     model: str = Field(min_length=1, max_length=200)
@@ -100,6 +101,7 @@ class ModelEntry(ModelConnection):
 class ModelRoute(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
     reasoning_content_compat: Literal['auto', 'on', 'off'] = 'auto'
+    reasoning_effort_conversion: Literal['off', 'manual'] = 'off'
     id: str = Field(min_length=1, max_length=200)
     upstream_model: str = Field(min_length=1, max_length=200)
     label: str = Field(default='', max_length=100)
@@ -498,9 +500,12 @@ def routes(settings, auth):
         except IndexBlocked as error:
             raise HTTPException(409, str(error)) from None
 
+    class MemoryPreparation(BaseModel):
+        reuse_existing_vectors: StrictBool = False
+
     @router.post('/v1/settings/prepare-memory')
-    def prepare_memory():
-        return prepare_selected(settings)
+    def prepare_memory(body: MemoryPreparation | None = None):
+        return prepare_selected(settings, reuse_existing_vectors=True) if body and body.reuse_existing_vectors else prepare_selected(settings)
 
     from ..compat.publication import publication_configured
     if not publication_configured(settings,'domain_recall_policy'):

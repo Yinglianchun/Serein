@@ -182,7 +182,8 @@ class Recall:
             scope_key = (scope.get('scope_anchor') or {}).get('arc_key', '')
             # Fallback never expands into an Arc menu with broader lookup visibility.
             result.update(render([by_ref[ref] for ref in result['selected_refs']], reader=None if surface_only else reader, scope_arc_key=scope_key,
-                                 body_char_limit=body_char_limit,delivered_menu_keys=delivered_menu_keys))
+                                 body_char_limit=body_char_limit,delivered_menu_keys=delivered_menu_keys,
+                                 related_candidates=result["related_candidates"]))
         for pool in pools.values():
             pool["status"] = "matched" if pool["items"] else "no_match"
         return {**result, "pools": pools, "suppressed": dict(rejected),

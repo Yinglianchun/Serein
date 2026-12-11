@@ -281,6 +281,7 @@
   "src/serein/recall/query.py",
   "src/serein/recall/reranker_input.py",
   "src/serein/recall/rendering.py",
+  "src/serein/recall/reuse_vectors.py",
   "src/serein/recall/routing.py",
   "src/serein/recall/scene.py",
   "src/serein/recall/service.py",

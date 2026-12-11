@@ -2570,7 +2570,7 @@ class SceneLinker:
         try:
             choice = response.choices[0] if response.choices else None
             raw = choice.message.content if choice else ""
-            finish_reason = choice.finish_reason if choice else None
+            finish_reason = getattr(choice, "finish_reason", None)
         except (AttributeError, IndexError, TypeError):
             raw = ""
             finish_reason = None

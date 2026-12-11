@@ -277,3 +277,132 @@ def test_opencode_go_session_is_optional_and_scoped_to_stable_chat_windows(deplo
     assert headers[0].startswith('ses_') and 'first' not in headers[0]
     assert headers[0] == headers[1] and headers[0] != headers[2]
     assert headers[3:] == [None,None]
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_reasoning_effort_mode_roundtrips_per_model(deployment, legacy):
+    settings, client = deployment
+    routes = [{'id': 'manual', 'upstream_model': 'opaque-manual', 'reasoning_effort_conversion': 'manual'},
+              {'id': 'default', 'upstream_model': 'opaque-default'}]
+    connection = {'base_url': 'https://synthetic.invalid/v1', 'protocol': 'anthropic'}
+    patch = {'models': [{**connection, **{k:v for k,v in row.items() if k != 'upstream_model'},
+                         'model': row['upstream_model'], 'label': row['id']} for row in routes]} if legacy else {
+        'upstreams': [{**connection, 'id': 'u', 'name': 'Synthetic', 'models': routes}]}
+    client.patch('/v1/settings', json=patch).raise_for_status()
+    assert task_model(settings.database, 'chat', requested='manual')['reasoning_effort_conversion'] == 'manual'
+    # Use the public grouped editor receipt, then read through a fresh app to check canonical persistence.
+    receipt = client.get('/v1/settings').json()
+    assert [m['reasoning_effort_conversion'] for m in receipt['upstreams'][0]['models']] == ['manual', 'off']
+    for upstream in receipt['upstreams']:
+        upstream.pop('api_key_configured', None)
+    client.patch('/v1/settings', json={'models': [], 'upstreams': receipt['upstreams']}).raise_for_status()
+    fresh = TestClient(create_app(settings, token='synthetic', live=True), headers={'Authorization':'Bearer synthetic'})
+    assert [m['reasoning_effort_conversion'] for m in fresh.get('/v1/settings').json()['upstreams'][0]['models']] == ['manual', 'off']
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('mode,options,expected', [
+    (None, {'reasoning_effort':'low'}, None),
+    ('off', {'reasoning_effort':'low'}, None),
+    ('manual', {'reasoning_effort':'low'}, {'type':'enabled', 'budget_tokens':1024}),
+    ('manual', {'reasoning_effort':'medium'}, {'type':'enabled', 'budget_tokens':4096}),
+    ('manual', {'reasoning_effort':'high'}, {'type':'enabled', 'budget_tokens':8192}),
+    ('manual', {'reasoning_effort':'low', 'thinking':{'type':'disabled'}}, {'type':'disabled'}),
+    ('manual', {'reasoning_effort':'low', 'thinking':{'type':'enabled', 'budget_tokens':1536, 'display':'omitted'}},
+               {'type':'enabled', 'budget_tokens':1536, 'display':'omitted'}),
+    ('off', {'reasoning_effort':'low', 'thinking':{'type':'disabled'}}, {'type':'disabled'}),
+    ('manual', {'reasoning_effort':'xhigh'}, None),
+    ('manual', {'reasoning_effort':['low']}, None),
+    ('manual', {}, None),
+    ('manual', {'reasoning_effort':'low', 'max_tokens':1024}, None),
+    ('manual', {'reasoning_effort':'low', 'max_tokens':1025}, {'type':'enabled', 'budget_tokens':1024}),
+    ('manual', {'reasoning_effort':'high', 'max_tokens':4096}, None),
+    ('manual', {'reasoning_effort':'low', 'max_tokens':None}, None),
+    ('manual', {'reasoning_effort':'low', 'max_tokens':None, 'max_completion_tokens':2048},
+               {'type':'enabled', 'budget_tokens':1024}),
+    ('manual', {'reasoning_effort':'low', 'tool_choice':'required'}, None),
+    ('manual', {'reasoning_effort':'low', 'tool_choice':{'type':'function', 'function':{'name':'lookup'}}}, None),
+    ('manual', {'reasoning_effort':'low', 'temperature':0.7}, None),
+    ('manual', {'reasoning_effort':'low', 'temperature':1}, {'type':'enabled', 'budget_tokens':1024}),
+    ('manual', {'reasoning_effort':'low', 'top_p':0.9}, None),
+    ('manual', {'reasoning_effort':'low', 'top_p':0.95}, {'type':'enabled', 'budget_tokens':1024}),
+    ('manual', {'reasoning_effort':'low', 'top_k':10}, None),
+])
+def test_chat_effort_conversion_reaches_anthropic_http(deployment, monkeypatch, stream, mode, options, expected):
+    from test_chat_image_transport import install_transport, reply
+    _, client = deployment
+    route = {'id':'alias', 'upstream_model':'opaque-haiku-alias'}
+    if mode is not None:
+        route['reasoning_effort_conversion'] = mode
+    client.patch('/v1/settings', json={'upstreams':[{'name':'Synthetic', 'base_url':'https://synthetic.invalid/v1',
+        'protocol':'anthropic', 'models':[route]}]}).raise_for_status()
+    seen = []
+    def handle(request):
+        assert str(request.url) == 'https://synthetic.invalid/v1/messages'
+        body = json.loads(request.content)
+        seen.append(body)
+        assert body['model'] == 'opaque-haiku-alias'
+        assert body.get('thinking') == expected
+        assert body['max_tokens'] == (options.get('max_tokens') or options.get('max_completion_tokens') or
+                                      (1024 if 'max_tokens' in options else 32768))
+        for field in ('temperature', 'top_p'):
+            if field in options:
+                assert body[field] == options[field]
+        if options.get('tool_choice') == 'required':
+            assert body['tool_choice'] == {'type':'any'}
+        elif isinstance(options.get('tool_choice'), dict):
+            assert body['tool_choice'] == {'type':'tool', 'name':'lookup'}
+        assert 'reasoning_effort' not in body and 'map_reasoning_effort' not in body
+        return reply('anthropic', stream)
+    install_transport(monkeypatch, handle)
+    result = client.post('/v1/chat/completions', json={'model':'alias', 'stream':stream,
+        'messages':[{'role':'user','content':'Synthetic question'}], 'max_tokens':32768,
+        'tools':[{'type':'function','function':{'name':'lookup','parameters':{'type':'object'}}}], **options})
+    assert result.status_code == 200, result.text
+    assert 'Synthetic answer' in result.text and len(seen) == 1
+
+
+def test_effort_conversion_stays_out_of_native_background_and_other_protocols(deployment, monkeypatch):
+    import asyncio
+    from test_chat_image_transport import install_transport, reply
+    from serein.model_runtime import TaskClient
+    settings, client = deployment
+    client.patch('/v1/settings', json={'upstreams':[
+        {'name':'Native', 'base_url':'https://native.invalid/v1', 'protocol':'anthropic',
+         'models':[{'id':'native', 'upstream_model':'opaque-native', 'reasoning_effort_conversion':'manual'}]},
+        {'name':'OpenAI', 'base_url':'https://openai.invalid/v1', 'protocol':'openai',
+         'models':[{'id':'openai', 'upstream_model':'opaque-openai', 'reasoning_effort_conversion':'manual'}]}],
+        'assignments':{'writer':'native'}, 'upstream':{'writer_enabled':True}}).raise_for_status()
+    seen = []
+    def handle(request):
+        body = json.loads(request.content)
+        seen.append((request.url.host, request.url.path, body))
+        if request.url.path.endswith('/responses'):
+            return httpx.Response(200, json={'id':'resp_synthetic', 'object':'response', 'status':'completed',
+                'output':[{'type':'message','role':'assistant','content':[{'type':'output_text','text':'Synthetic answer'}]}]})
+        text = '{"body":"Synthetic draft"}' if body.get('system', '').startswith('\nReturn only JSON') else 'Synthetic answer'
+        return reply('anthropic' if request.url.host == 'native.invalid' else 'openai', False, text=text)
+    install_transport(monkeypatch, handle)
+    common = {'model':'native', 'messages':[{'role':'user','content':'Synthetic question'}],
+              'max_tokens':32768, 'reasoning_effort':'low'}
+    client.post('/anthropic/v1/messages', json=common).raise_for_status()
+    assert seen[-1][1] == '/v1/messages' and 'thinking' not in seen[-1][2]
+    explicit = {'type':'adaptive', 'display':'omitted'}
+    client.post('/v1/messages', json={**common, 'thinking':explicit, 'output_config':{'effort':'high'}}).raise_for_status()
+    assert seen[-1][2]['thinking'] == explicit and seen[-1][2]['output_config'] == {'effort':'high'}
+    asyncio.run(TaskClient(settings.database, 'writer').create(**common))
+    assert 'thinking' not in seen[-1][2]
+    writer = client.post('/v1/models/writer', json={'prompt':'Synthetic material',
+        'output_schema':{'type':'object','properties':{'body':{'type':'string'}},'required':['body']}})
+    writer.raise_for_status()
+    assert writer.json() == {'result':{'body':'Synthetic draft'}}
+    assert 'thinking' not in seen[-1][2] and seen[-1][2]['max_tokens'] == 1024
+    client.post('/v1/chat/completions', json={**common, 'model':'openai'}).raise_for_status()
+    assert seen[-1][1] == '/v1/chat/completions' and seen[-1][2]['reasoning_effort'] == 'low'
+    client.post('/v1/responses', json={'model':'openai','input':'Synthetic question',
+                'reasoning':{'effort':'low'}, 'max_output_tokens':32768}).raise_for_status()
+    assert seen[-1][1] == '/v1/responses' and seen[-1][2]['reasoning'] == {'effort':'low'}
+    # An assistant prefill must keep working without inferred manual thinking.
+    client.post('/v1/chat/completions', json={**common, 'messages':[*common['messages'],
+                {'role':'assistant','content':'Synthetic prefill'}]}).raise_for_status()
+    assert 'thinking' not in seen[-1][2]

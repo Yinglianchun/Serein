@@ -1,6 +1,6 @@
 """Germany-compatible cards and context. Rendering never records delivery."""
 
-from .germany.gateway import GatewayService
+from .germany.gateway import GatewayService, RECALL_READ_EVIDENCE_TIP
 from .germany.utils import bucket_text_for_embedding
 from .germany.arc_materials import build_arc_materials, displayed_arc_materials, arc_materials_fingerprint
 from .dates import memory_dates, date_lines
@@ -73,8 +73,14 @@ def read_arc_picks(reader, arc_key, picks, *, with_evidence=False):
                       for p in dict.fromkeys(picks)]}
 
 
-def render(hits, *, reader=None, body_char_limit=1200, scope_arc_key='', delivered_menu_keys=()):
+def render(hits, *, reader=None, body_char_limit=1200, scope_arc_key='', delivered_menu_keys=(),
+           related_candidates=()):
     by_owner, menus = _arcs(reader, hits) if reader else ({}, {})
+    links_by_seed = {}
+    for related in related_candidates:
+        links_by_seed.setdefault(related['seed_id'], []).append({
+            'id': f"{related['kind']}:{related['id']}", 'title': related['title'],
+        })
     cards, parts, used = [], [], {}
     for hit in hits:
         doc = hit['object']['document']
@@ -112,6 +118,8 @@ def render(hits, *, reader=None, body_char_limit=1200, scope_arc_key='', deliver
         if excerpt:
             card['source_spans'] = spans
             card['reranker_input_tokens'] = excerpt.get('input_tokens')
+        if links := links_by_seed.get(hit['id']):
+            card['related_memories'] = links
         cards.append(card)
         lines = [f'[typed_memory ref={ref}]', f'title: {title}']
         lines.extend(date_lines(card))
@@ -125,6 +133,8 @@ def render(hits, *, reader=None, body_char_limit=1200, scope_arc_key='', deliver
             lines.append('可能是你的相关记忆，若无关可忽略')
         lines.extend(['text: |', *(f'  {line}' for line in body.splitlines()), '[/typed_memory]'])
         parts.append('\n'.join(lines))
+    if section := GatewayService._related_memory_section(cards):
+        parts.append(section)
     included, suppressed, fingerprints = [], [], {}
     for key, menu in used.items():
         if key in delivered_menu_keys:
@@ -141,7 +151,7 @@ def render(hits, *, reader=None, body_char_limit=1200, scope_arc_key='', deliver
         included.append(key)
         fingerprints[key] = menu['menu_fingerprint']
     if cards:
-        parts.append('需要绑定原文时，用 read_memory(identifier=Event或Scene记忆ID, with_evidence=True) 一次读取正文及全部当前有效证据。')
+        parts.append(RECALL_READ_EVIDENCE_TIP)
     context = '\n\n'.join(parts)
     return {'cards': cards, 'context': context,
             'additional_context': GatewayService._render_hook_recall_additional_context(cards),

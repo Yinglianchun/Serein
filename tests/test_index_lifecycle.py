@@ -620,3 +620,64 @@ def test_application_shutdown_releases_monitor_file_handles(runtime):
     settings.index.rename(moved)
     moved.rename(settings.index)
     assert reconcile_deleted(settings)['checked'] is True
+
+
+def test_prepare_memory_reuses_only_compatible_index_when_requested(runtime, monkeypatch):
+    settings, client, _, event, scene = runtime
+    dimension = 2
+    original_init = httpx.Client.__init__
+
+    def respond(request):
+        assert request.url.host == 'synthetic.invalid'
+        payload = json.loads(request.content)
+        texts = payload['input']
+        texts = texts if isinstance(texts, list) else [texts]
+        return httpx.Response(200, json={'model': payload['model'], 'data': [
+            {'index': i, 'embedding': [1] + [0] * (dimension - 1)} for i, _ in enumerate(texts)]})
+
+    def offline_init(self, *args, **kwargs):
+        kwargs.setdefault('transport', httpx.MockTransport(respond))
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, '__init__', offline_init)
+    models = [{'id': alias, 'label': alias, 'model': upstream, 'protocol': 'openai',
+               'base_url': 'https://synthetic.invalid/v1'}
+              for alias, upstream in [('original', 'one'), ('same-a', 'one'), ('same-b', 'one'),
+                                      ('different', 'two'), ('different-size', 'one')]]
+    assert client.patch('/v1/settings', json={'models': models, 'assignments': {
+        'embedding': 'original', 'reranker': 'original'}}).is_success
+    old = post(client, '/v1/settings/prepare-memory', {})
+    assert old['vectors']['embedded'] == 2 and old['passages']['embedded'] > 0
+    old_index = effective_settings(settings).index
+    old_snapshot = snapshot(old_index)
+
+    def select(alias, payload):
+        assert client.patch('/v1/settings', json={'assignments': {'embedding': alias}}).is_success
+        return post(client, '/v1/settings/prepare-memory', payload)
+
+    normal = select('same-a', {})
+    assert 'vector_reuse' not in normal
+    assert normal['vectors']['embedded'] == 2 and normal['passages']['embedded'] > 0
+
+    reuse = {'reuse_existing_vectors': True}
+    copied = select('same-b', reuse)
+    assert copied['vector_reuse'] == {'source_found': True, 'whole': 2, 'passages': old['passages']['embedded']}
+    assert copied['vectors']['embedded'] == copied['passages']['embedded'] == 0
+    current = effective_settings(settings).index
+    assert current != old_index
+    assert {event, scene} <= {ref.split(':', 1)[1] for ref in lookup(client, 'semantic')['selected_refs']}
+
+    unrelated = select('different', reuse)
+    assert unrelated['vector_reuse'] == {'source_found': False, 'whole': 0, 'passages': 0}
+    assert unrelated['vectors']['embedded'] == 2
+
+    dimension = 3
+    changed_dimension = select('different-size', reuse)
+    assert changed_dimension['dimension'] == 3 and not changed_dimension['vector_reuse']['source_found']
+    assert changed_dimension['vectors']['embedded'] == 2
+
+    assert snapshot(old_index) == old_snapshot
+    dimension = 2
+    assert client.patch('/v1/settings', json={'assignments': {'embedding': 'original'}}).is_success
+    assert effective_settings(settings).index == old_index
+    assert {event, scene} <= {ref.split(':', 1)[1] for ref in lookup(client, 'semantic')['selected_refs']}

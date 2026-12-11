@@ -570,5 +570,6 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
         result['suppressed']=dict(suppressed)
         result['related_candidates']=scene.related_candidates(search.reader,[h['id'] for h in hits],query,engine.policy)
         result.update(render(hits,reader=search.reader,body_char_limit=body_char_limit,
-                    scope_arc_key=(scope.get('scope_anchor') or {}).get('arc_key',''),delivered_menu_keys=delivered_menu_keys))
+                    scope_arc_key=(scope.get('scope_anchor') or {}).get('arc_key',''),delivered_menu_keys=delivered_menu_keys,
+                    related_candidates=result['related_candidates']))
         return {**result,'status':'matched' if hits else 'no_match'}

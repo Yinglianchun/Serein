@@ -97,6 +97,7 @@ def related_candidates(reader, seed_ids, query, policy, limit=1, *, include_deli
                 continue
             imported=metadata.get('linker_version') in {'legacy-edge-import-v1','legacy-edge-import-v2'}
             found[target] = {"id": target, "kind": obj['kind'], "edge_id": row["id"], "seed_id": seed,
+                             "title": str(obj["document"]["title"] or "").strip() or target,
                              "disposition": "candidate", "reason": "legacy_relationship_not_evidence" if imported else "confirmed_relationship_not_evidence"}
             if len(found) == limit:
                 return list(found.values())

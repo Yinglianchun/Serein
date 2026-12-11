@@ -121,6 +121,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
   const trimChanged = contextTrimEnabled !== (config?.upstream.context_trim_enabled ?? false)
     || (contextTrimEnabled && Number(keepTurns) !== (config?.upstream.context_keep_turns ?? 20));
   const [trimStatus,setTrimStatus]=useState("");
+  const [reuseExistingVectors, setReuseExistingVectors] = useState(false);
   const [indexDraft,setIndexDraft]=useState({});
   const [cooldownDraft,setCooldownDraft]=useState({});
   const cooldownMode=cooldownDraft.cooldown_mode ?? config?.recall?.cooldown_mode ?? 'rounds';
@@ -309,10 +310,11 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
   }
   async function prepare() {
     if(busy)return;
+    setReuseExistingVectors(false);
     setBusy(true);setStatus("正在准备路由和记忆向量，这会调用你选择的 embedding 模型…");
     setConfig(current=>({...current,memory_ready:false}));
     try {
-      const result=await prepareMemoryIndex({loadSettings:instanceSettings});
+      const result=await prepareMemoryIndex({loadSettings:instanceSettings,reuseExistingVectors});
       if(result.config)setConfig(result.config);
       setStatus(result.message);
     } finally{setBusy(false);}
@@ -349,6 +351,9 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       <p><button type="button" className="settings-link" onClick={onOpenCatalog}>管理上游与模型</button></p>
       <label className="settings-toggle"><span><strong>聊天时自动带入记忆</strong><small>{memoryAvailabilitySummary(config)}</small></span>
         <input type="checkbox" role="switch" disabled={working||!config.memory_ready} checked={config.upstream.memory_enabled} onChange={event=>option("memory_enabled",event.target.checked)} /></label>
+      <label className="settings-toggle"><span><strong>本次准备时复用兼容的旧向量</strong>
+        <small>仅同一上游的同一模型（例如只换 Serein 内的别名）、向量设置与维度一致时可复用。上游若原地更换了模型版本，复用可能影响召回准确率；不同模型会重新生成。</small></span>
+        <input type="checkbox" role="switch" disabled={busy||!config.assignments.embedding} checked={reuseExistingVectors} onChange={event=>setReuseExistingVectors(event.target.checked)} /></label>
       <div className="settings-actions"><button disabled={busy || !config.assignments.embedding || (config.index_status && config.index_status.status !== "ready")} type="button" onClick={prepare}>建立 / 补齐检索索引</button>
         <button type="button" disabled={busy} onClick={async()=>{try{await refreshIndexStatus();}catch(error){setStatus(error.message);}}}>刷新索引状态</button>
         {(config.index_status?.status === 'paused' || config.index_status?.status === 'running') && <button type="button" disabled={busy} onClick={recoverIndex}>修正后恢复索引</button>}

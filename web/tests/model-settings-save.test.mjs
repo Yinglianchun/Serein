@@ -250,3 +250,27 @@ test('saving a model preserves its optional reranker endpoint',async()=>{
   },{upstreams:[{id:'u',name:'Synthetic',base_url:base,protocol:'openai',
     models:[{id:'r',upstream_model:'qwen3-rerank'}]}],assignments:{reranker:'r'}});
 });
+
+
+test('per-model effort conversion saves through the model form and retains the receipt',async()=>{
+  await withModelSettings(async({app,saves,field,click})=>{
+    const label='reasoning_effort 转换';
+    assert.equal(field(label).value,'off');
+    const change=async value=>app.act(async()=>{
+      const select=field(label);select.value=value;select.dispatchEvent(new Event('change',{bubbles:true}));
+    });
+    await change('manual');
+    await click('保存上游与模型');
+    assert.equal(saves.at(-1).upstreams[0].models[0].reasoning_effort_conversion,'manual');
+    assert.equal(field(label).value,'manual');
+    assert.equal(saves.at(-1).upstreams[0].models[1].reasoning_effort_conversion,undefined);
+    await app.act(async()=>{app.setPage('summary');});
+    await app.act(async()=>{app.setPage('models');});
+    assert.equal(field(label).value,'manual');
+    await change('off');
+    await click('保存上游与模型');
+    assert.equal(saves.at(-1).upstreams[0].models[0].reasoning_effort_conversion,'off');
+    assert.equal(field(label).value,'off');
+  },{upstreams:[{id:'u',name:'Synthetic',base_url:'https://synthetic.invalid/v1',protocol:'anthropic',
+    models:[{id:'a',upstream_model:'opaque-a'},{id:'b',upstream_model:'opaque-b'}]}]});
+});

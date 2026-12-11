@@ -93,7 +93,39 @@ def deepseek_tool_reasoning_compat(model, payload, *, window_id=''):
     return result, count
 
 
-def request_for(model, payload, *, window_id='', go_session_id=None, responses=False):
+def _manual_thinking_from_effort(model, payload, converted):
+    """Opt-in Chat Completions mapping, with caller-supplied thinking taking priority."""
+    if (model.get('reasoning_effort_conversion', 'off') != 'manual'
+            or 'thinking' in payload or 'thinking' in converted
+            or 'reasoning_effort' not in payload):
+        return
+    # Local policy, not a provider ratio. Never raise max_tokens or change sampling/tools.
+    effort = payload['reasoning_effort']
+    budget = {'low': 1024, 'medium': 4096, 'high': 8192}.get(effort) if isinstance(effort, str) else None
+    reason = None
+    if budget is None:
+        reason = 'unsupported_effort'
+    elif converted['max_tokens'] <= budget:
+        reason = 'insufficient_max_tokens'
+    elif converted.get('tool_choice', {}).get('type') in ('any', 'tool'):
+        reason = 'forced_tool_choice'
+    elif (payload.get('temperature') is not None and
+          (type(payload['temperature']) not in (int, float) or payload['temperature'] != 1)):
+        reason = 'incompatible_temperature'
+    elif payload.get('top_k') is not None:
+        reason = 'incompatible_top_k'
+    elif (payload.get('top_p') is not None and
+          (type(payload['top_p']) not in (int, float) or not 0.95 <= payload['top_p'] <= 1)):
+        reason = 'incompatible_top_p'
+    elif converted['messages'] and converted['messages'][-1].get('role') == 'assistant':
+        reason = 'assistant_prefill'
+    if reason:
+        logger.warning('Gateway skipped reasoning_effort conversion | reason=%s', reason)
+        return
+    converted['thinking'] = {'type': 'enabled', 'budget_tokens': budget}
+
+
+def request_for(model, payload, *, window_id='', go_session_id=None, responses=False, map_reasoning_effort=False):
     adapter = ClientContext()
     payload = {**payload, 'model': model['model']}
     payload.pop('reasoning_content_compat', None)
@@ -103,6 +135,8 @@ def request_for(model, payload, *, window_id='', go_session_id=None, responses=F
         if isinstance(payload.get('thinking'), dict):
             payload['_serein_anthropic_thinking'] = payload['thinking']
         converted = adapter._anthropic_payload_for_upstream(payload, {'upstream': model, 'upstream_model': model['model']})
+        if map_reasoning_effort and not responses:
+            _manual_thinking_from_effort(model, payload, converted)
         # Official Haiku 5.5 rejects sampling controls. Keep legacy models and
         # proxy capabilities unchanged instead of guessing from model prefixes.
         if ((urlsplit(str(model.get('base_url') or '')).hostname or '').lower() == 'api.anthropic.com'
@@ -155,9 +189,9 @@ def normalize_response(model, result):
                       'cache_creation_input_tokens':usage.get('cache_creation_input_tokens',0)}}
 
 
-async def complete(model, payload, *, window_id='', go_session_id=None, responses=False):
+async def complete(model, payload, *, window_id='', go_session_id=None, responses=False, map_reasoning_effort=False):
     url, headers, body = request_for(model, {**payload, 'stream':False}, window_id=window_id,
-                                     go_session_id=go_session_id, responses=responses)
+                                     go_session_id=go_session_id, responses=responses, map_reasoning_effort=map_reasoning_effort)
     timeout=httpx.Timeout(model.get('request_timeout_seconds',120),connect=15,pool=15)
     started=monotonic()
     try:

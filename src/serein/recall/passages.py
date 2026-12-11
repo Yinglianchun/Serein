@@ -184,7 +184,7 @@ def passage_coverage(settings):
 
 
 @guarded_index
-def fill_passages(settings, *, client=None, batch_size=None, concurrency=None, progress=None, document_ids=None, with_coverage=True):
+def fill_passages(settings, *, client=None, batch_size=None, concurrency=None, progress=None, document_ids=None, with_coverage=True, reuse_index=None):
     from ..configured_models import recall_settings
     from .policy import RecallPolicy
     from .embedding_batches import request_batches
@@ -196,6 +196,10 @@ def fill_passages(settings, *, client=None, batch_size=None, concurrency=None, p
     client=client or EmbeddingClient(settings.database,settings.index,**settings.embedding)
     document_ids=None if document_ids is None else set(document_ids)
     prepare_passages(settings,document_ids=document_ids,client=client)
+    reused = 0
+    if reuse_index is not None:
+        from .reuse_vectors import copy_vectors
+        reused = copy_vectors(settings, reuse_index, passages=True)
     with Search(settings.database,settings.index) as search:
         stored=json.loads(search.conn.execute("SELECT value FROM settings WHERE key='embedding_profile'").fetchone()[0])
         if stored != client.profile: raise ValueError('Passage provider profile differs from index')
@@ -226,4 +230,5 @@ def fill_passages(settings, *, client=None, batch_size=None, concurrency=None, p
                     report['embedded']+=cursor.rowcount
             report['requests']+=1
             if progress: progress(dict(report))
-    return {**report,**({'coverage':passage_coverage(settings)} if with_coverage else {})}
+    return {**report, **({'reused_prior_model':reused} if reuse_index is not None else {}),
+            **({'coverage':passage_coverage(settings)} if with_coverage else {})}

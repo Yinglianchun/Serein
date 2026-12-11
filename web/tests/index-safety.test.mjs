@@ -44,8 +44,8 @@ test('web recovery uses server credential proxy, same-origin JSON and state toke
       requests.push({url,options});
       return {ok:true,status:200,json:async()=>({status:'ready'})};
     });
-    const invoke=async(method,url,origin)=>{
-      const request=Readable.from([Buffer.from(JSON.stringify({confirm:'RESUME_INDEX_EMBEDDING',recovery_token:'observed'}))]);
+    const invoke=async(method,url,origin,body={confirm:'RESUME_INDEX_EMBEDDING',recovery_token:'observed'})=>{
+      const request=Readable.from([Buffer.from(JSON.stringify(body))]);
       Object.assign(request,{method,url,headers:{'content-type':'application/json',host:'localhost',...(origin?{origin}:{})}});
       const response={setHeader(){},end(text){this.payload=JSON.parse(text);}};
       await handlers.get('/__serein/settings')(request,response);
@@ -58,6 +58,9 @@ test('web recovery uses server credential proxy, same-origin JSON and state toke
     assert.equal(requests[0].url,'http://synthetic.invalid/v1/settings/resume-index');
     assert.equal(requests[0].options.headers.Authorization,'Bearer synthetic-server-only');
     assert.deepEqual(JSON.parse(requests[0].options.body),{confirm:'RESUME_INDEX_EMBEDDING',recovery_token:'observed'});
+    assert.equal((await invoke('POST','/prepare-memory','http://localhost',{reuse_existing_vectors:true})).statusCode,200);
+    assert.equal(requests[1].url,'http://synthetic.invalid/v1/settings/prepare-memory');
+    assert.deepEqual(JSON.parse(requests[1].options.body),{reuse_existing_vectors:true});
   } finally {
     for(const [key,value] of [['SEREIN_MEMORY_URL',previous.url],['SEREIN_MEMORY_TOKEN',previous.token]]) {
       if(value===undefined)delete process.env[key];else process.env[key]=value;

@@ -47,3 +47,14 @@ def test_relation_response_raw_debug_is_explicit_and_only_for_invalid_output(tmp
     with caplog.at_level(logging.WARNING, logger='serein_brain.scene_linker'):
         assert call(linker, '{"edges":[]}') == {'edges': []}
     assert not caplog.records
+
+
+def test_scene_linker_accepts_valid_json_without_finish_reason(tmp_path, caplog):
+    linker = SceneLinker({'serein_database': str(tmp_path / 'synthetic.db'), 'scene_linker': {}})
+    client = response_client('{"edges":[]}')
+    del client.chat.completions.create.return_value.choices[0].finish_reason
+    provider = {'name': 'synthetic', 'model': 'deepseek-flash', 'base_url': 'https://api.deepseek.com',
+                'protocol': 'openai', 'client': client}
+    with caplog.at_level(logging.WARNING, logger='serein_brain.scene_linker'):
+        assert asyncio.run(linker._call_provider(provider, {'new_scene': {}})) == {'edges': []}
+    assert not caplog.records

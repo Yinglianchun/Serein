@@ -116,6 +116,44 @@ def test_only_confirmed_relationships_expand_from_selected_scene(setup):
     assert result["selected_refs"] == ["scene:scene_a"]
     assert [item["id"] for item in result["related_candidates"]] == ["scene_related"]
     assert all(item["disposition"] == "candidate" and "object" not in item for item in result["related_candidates"])
+    assert result["cards"][0]["related_memories"] == [{"id": "scene:scene_related", "title": "相关场景"}]
+
+    from serein.api.read_text import recall_text
+    heading = "可能相关的记忆："
+    line = "- scene:scene_related · 相关场景"
+    for output, closing in (
+        (result["context"], "[/typed_memory]"),
+        (result["additional_context"], "[/memory_card]"),
+        (recall_text(result, with_evidence=False), "[/typed_memory]"),
+    ):
+        assert output.index(closing) < output.index(heading)
+        assert heading + "\n" + line in output
+        assert "边上那一天" not in output
+        assert "未审核" not in output
+    assert "[arc_materials" not in result["context"]
+    assert result["context"].endswith("需要消息原文时，用 read_memory(identifier=Event或Scene记忆ID, with_evidence=True)。")
+
+    with Store(setup.database) as store:
+        store.create("with_arc", "narrative", "此处的叙事卷", "旧时光的故事。",
+                     metadata={"arc_key": "arc:rain"})
+        store.conn.execute("INSERT INTO narrative_materials VALUES "
+                           "('with_arc',1,'fixture','scene','scene_a','linked','{}')")
+    with_arc = Recall(setup).run("窗边那场雨")["context"]
+    assert with_arc.index("[/typed_memory]") < with_arc.index(heading) < with_arc.index("[arc_materials key=arc:rain]")
+    assert "边上那一天" not in with_arc
+
+    for result in (
+        Recall(setup).run("窗边那场雨", exclude_ids=["scene:scene_related"]),
+        Recall(setup).run("窗边那场雨", delivered_ids=["scene:scene_related"]),
+    ):
+        assert result["selected_refs"] == ["scene:scene_a"]
+        assert "related_memories" not in result["cards"][0]
+
+    with Store(setup.database) as store:
+        store.set_lifecycle("scene_related", "deleted")
+    deleted = Recall(setup).run("窗边那场雨")
+    assert deleted["selected_refs"] == ["scene:scene_a"]
+    assert "scene_related" not in deleted["context"]
 
 
 def test_disabled_association_keeps_direct_lookup_and_does_not_expand_edges(setup):

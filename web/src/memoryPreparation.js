@@ -47,6 +47,12 @@ export function memoryPreparationSummary(result = {}) {
       parts.push(`已有分段向量：已覆盖 ${coverage.covered} / ${coverage.passages} 段，缺失 ${coverage.missing} 段。此比例只统计已有分段，不代表所有长记忆均已分段。`);
     } else parts.push('分段向量覆盖情况未知。');
   } else parts.push('分段检索状态和向量覆盖情况未知。');
+  if (result.vector_reuse) {
+    const {source_found, whole, passages} = result.vector_reuse;
+    parts.push(source_found
+      ? `已从同一上游模型的旧索引复用：整篇 ${displayCount(whole)} 条、分段 ${displayCount(passages)} 段。`
+      : '未找到兼容的旧索引，按当前模型建立 / 补齐。');
+  }
   parts.push('实际新增为 0 可能是复用了已有向量，也可能是跳过了内容；请以覆盖和跳过情况为准。向量覆盖不保证每次都会召回，召回规则仍然生效。');
   return parts.join(' ');
 }
@@ -57,11 +63,11 @@ export function memoryAvailabilitySummary(config) {
     : '检索配置尚未通过检查。选择并保存 embedding 和 reranker 后，点击下方建立 / 补齐检索索引；准备失败后需重试。';
 }
 
-export async function prepareMemoryIndex({fetchImpl = fetch, loadSettings}) {
+export async function prepareMemoryIndex({fetchImpl = fetch, loadSettings, reuseExistingVectors = false}) {
   let message;
   try {
     const response = await fetchImpl('/__serein/settings/prepare-memory', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(reuseExistingVectors ? {reuse_existing_vectors: true} : {}),
     });
     if (!response.ok) throw new Error('prepare_failed');
     message = memoryPreparationSummary(await response.json());
