@@ -233,3 +233,20 @@ for(const saveButton of ['保存上游与模型','保存自动摘要设置']) {
     },replacementState());
   });
 }
+
+
+test('saving a model preserves its optional reranker endpoint',async()=>{
+  const base='https://synthetic.invalid/compatible-api/v1';
+  await withModelSettings(async({saves,field,type,click})=>{
+    const label='Reranker 完整地址';
+    const endpoint=base+'/reranks';
+    await type(label,endpoint);
+    await click('保存上游与模型');
+    assert.equal(saves.at(-1).upstreams[0].models[0].reranker_endpoint,endpoint);
+    assert.equal(field(label).value,endpoint);
+    await type(label,'');
+    await click('保存上游与模型');
+    assert.equal(saves.at(-1).upstreams[0].models[0].reranker_endpoint,'');
+  },{upstreams:[{id:'u',name:'Synthetic',base_url:base,protocol:'openai',
+    models:[{id:'r',upstream_model:'qwen3-rerank'}]}],assignments:{reranker:'r'}});
+});

@@ -68,7 +68,11 @@ export function UpstreamSettings({upstreams,modelIds=[],assignments={},onChange,
         <p className="model-connection-help">仅用于 Chat Completions：优先恢复已缓存原文；工具请求或历史含工具调用时，为缺失字段补空。中转隐藏模型名时可手动开启。这不是思考开关，也不能恢复已丢失的推理；关闭只停止补空。请在工具轮次结束后调整，修改设置会切换缓存命名空间。</p>
         </details>
         {[assignments.embedding,assignments.reranker].includes(model.id)&&<p className="model-connection-help">用于{assignments.embedding===model.id?'向量':'重排'}，不出现在聊天模型列表中。</p>}
-        <details><summary>向量选项</summary>
+        <details><summary>向量与重排选项</summary>
+          <label className="settings-field"><span>Reranker 完整地址（可选）</span><input type="url"
+            value={model.reranker_endpoint || ""} placeholder="留空时使用 API Base URL + /rerank"
+            onChange={event=>editModel(upstream,index,{reranker_endpoint:event.target.value})} /></label>
+          <p className="model-connection-help">仅用于重排，与上游 Base URL 使用相同域名、协议和端口。百炼可填其完整的 /reranks 地址。</p>
           <label className="settings-field"><span>向量维度（可留空自动读取）</span><input type="number" min="1" max="65536" value={model.dimension || ""} onChange={event=>editModel(upstream,index,{dimension:Number(event.target.value) || null})} /></label>
           <label className="settings-field"><span>Embedding 查询指令</span><input value={model.query_instruction || ""} onChange={event=>editModel(upstream,index,{query_instruction:event.target.value})} /></label>
           <label className="settings-field"><span>Embedding 文档指令</span><input value={model.document_instruction || ""} onChange={event=>editModel(upstream,index,{document_instruction:event.target.value})} /></label>

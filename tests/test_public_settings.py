@@ -1087,3 +1087,44 @@ def test_prepared_route_editor_after_startup(deployment, monkeypatch):
     assert published['policy'] == json.loads(original_routes)['policy']
     assert published['routes'][0]['threshold'] == .71
     assert prepared_path.read_bytes() == original_routes
+
+
+def test_reranker_endpoint_override_is_saved_used_and_clearable(deployment):
+    from serein.adapters.reranker import RerankerClient
+    from serein.configured_models import effective_settings
+
+    settings, client = deployment
+    base = 'https://rerank.invalid/compatible-api/v1'
+    endpoint = base + '/reranks'
+    route = {'id': 'r', 'upstream_model': 'qwen3-rerank'}
+    upstream = {'id': 'provider', 'name': 'Provider', 'base_url': base, 'api_key': 'dummy',
+                'models': [route, {'id': 'chat', 'upstream_model': 'synthetic-chat'}]}
+    saved = client.patch('/v1/settings', json={'upstreams': [upstream],
+                                              'assignments': {'reranker': 'r', 'chat': 'chat'}})
+    assert saved.is_success, saved.text
+    assert effective_settings(settings).reranker['endpoint'] == base + '/rerank'
+
+    route['reranker_endpoint'] = endpoint
+    saved = client.patch('/v1/settings', json={'upstreams': [upstream]})
+    assert saved.is_success, saved.text
+    assert client.get('/v1/settings').json()['upstreams'][0]['models'][0]['reranker_endpoint'] == endpoint
+    assert task_model(settings.database, 'chat')['base_url'] == base
+
+    def handler(request):
+        assert str(request.url) == endpoint
+        assert request.headers['Authorization'] == 'Bearer dummy'
+        assert json.loads(request.content)['model'] == 'qwen3-rerank'
+        return httpx.Response(200, json={'results': [{'index': 0, 'relevance_score': .9}]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as upstream_client:
+        rank = RerankerClient(**effective_settings(settings).reranker)
+        assert rank('synthetic query', [{'ref': 'event:1', 'title': 'test', 'body': 'synthetic text'}],
+                    client=upstream_client) == {'event:1': .9}
+
+    route['reranker_endpoint'] = 'https://unrelated.invalid/v1/reranks'
+    assert not client.patch('/v1/settings', json={'upstreams': [upstream]}).is_success
+    assert effective_settings(settings).reranker['endpoint'] == endpoint
+
+    route['reranker_endpoint'] = ''
+    assert client.patch('/v1/settings', json={'upstreams': [upstream]}).is_success
+    assert effective_settings(settings).reranker['endpoint'] == base + '/rerank'

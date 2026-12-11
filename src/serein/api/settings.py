@@ -86,6 +86,8 @@ class ModelEntry(ModelConnection):
     tokenizer: TokenizerWindow | None = None
     query_instruction: str = Field(default='', max_length=1000)
     document_instruction: str = Field(default='', max_length=1000)
+    reranker_endpoint: str | None = Field(default=None, max_length=2000)
+    _reranker_endpoint = field_validator('reranker_endpoint')(api_base)
 
     @model_serializer(mode='wrap')
     def preserve_explicit_tokenizer_clear(self, handler):
@@ -105,6 +107,8 @@ class ModelRoute(BaseModel):
     tokenizer: TokenizerWindow | None = None
     query_instruction: str = Field(default='', max_length=1000)
     document_instruction: str = Field(default='', max_length=1000)
+    reranker_endpoint: str | None = Field(default=None, max_length=2000)
+    _reranker_endpoint = field_validator('reranker_endpoint')(api_base)
 
 
 class UpstreamEntry(ModelConnection):
@@ -558,6 +562,8 @@ def routes(settings, auth):
             where = f'第 {location[1] + 1} 个上游' if len(location) > 1 and isinstance(location[1], int) else '上游列表'
             if location[-1] == 'base_url':
                 message = '请在 base_url 填写纯 HTTP(S) 地址，去掉链接标记、账号密码、查询参数和片段。'
+            elif location[-1] == 'reranker_endpoint':
+                message = '请填写纯 HTTP(S) 重排地址，不含账号密码、查询参数和片段。'
             elif location[-1] == 'name':
                 message = '请填写有效的上游名称。'
             elif 'models' in location:

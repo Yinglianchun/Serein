@@ -6,7 +6,7 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
-from .deployment import read_settings, task_model, task_model_from_settings
+from .deployment import read_settings, reranker_url, task_model, task_model_from_settings
 
 _prepare_lock = threading.Lock()
 _resources = Path(__file__).parent / 'resources'
@@ -52,7 +52,7 @@ def effective_settings(settings, *, preparing=False):
             recall={**changes['recall'],'routing_file':str(root/'routes.json'),
                     'germany_policy_file':str(root/'policy.json')})
     if reranker:
-        changes['reranker']={'endpoint':reranker['base_url']+'/rerank','model':reranker['model'],'api_key':reranker.get('api_key',''),
+        changes['reranker']={'endpoint':reranker_url(reranker),'model':reranker['model'],'api_key':reranker.get('api_key',''),
                             **({'tokenizer':reranker['tokenizer']} if reranker.get('tokenizer') else {})}
     return replace(settings,**changes)
 

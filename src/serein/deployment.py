@@ -74,10 +74,30 @@ def feature_enabled(database, name):
     return bool(read_settings(database)['features'].get(name,False))
 
 
+def reranker_url(model):
+    base = model['base_url']
+    endpoint = model.get('reranker_endpoint')
+    if not endpoint:
+        return base + '/rerank'
+
+    def origin(value):
+        url = urlsplit(value)
+        port = url.port if url.port is not None else (443 if url.scheme == 'https' else 80)
+        return url.scheme, url.hostname, port
+
+    # This request reuses the upstream's credentials. An override is a path
+    # on that upstream, not permission to send its API key to another origin.
+    url = urlsplit(endpoint)
+    if (url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password
+            or url.query or url.fragment or not url.path.strip('/') or origin(endpoint) != origin(base)):
+        raise ValueError('Reranker 完整地址必须是同一上游的 HTTP(S) 接口，不含账号密码、查询参数或片段。')
+    return endpoint
+
+
 def grouped_upstreams(state):
     """Present legacy connections in the same editor without losing credentials."""
     groups = deepcopy(state['upstreams'])
-    route_keys = ('id','label','dimension','query_instruction','document_instruction','tokenizer','reasoning_content_compat')
+    route_keys = ('id','label','dimension','query_instruction','document_instruction','tokenizer','reasoning_content_compat','reranker_endpoint')
     for model in state['models']:
         connection = {key:value for key,value in model.items() if key not in (*route_keys,'model')}
         group = next((item for item in groups if all(item.get(key, '') == connection.get(key, '')
@@ -212,6 +232,9 @@ def save_settings(database, changes):
         if changes.get('features',{}).get('anti_retreat') is False:
             store.conn.execute("UPDATE background_state SET value_json=json_set(value_json,'$.pending',json('{}'),'$.token','','$.running_until',0) WHERE name LIKE 'anti_retreat:%'")
         catalog = configured_models(current)
+        for item in catalog:
+            if item.get('reranker_endpoint'):
+                reranker_url(item)
         if any(item.get('reasoning_content_compat', 'auto') not in ('auto', 'on', 'off') for item in catalog):
             raise ValueError('Unknown reasoning content compatibility policy')
         known = {item['id'] for item in catalog}
