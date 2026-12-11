@@ -24,6 +24,7 @@ const web = await preview({ root: fileURLToPath(new URL('../', import.meta.url))
   preview: { host: '127.0.0.1', port: Number(process.env.SEREIN_PREVIEW_PORT || 4173), strictPort: true, allowedHosts: true } });
 const bearerPaths = new Set(['/v1/models', '/v1/chat/completions', '/v1/responses',
   '/api/hook/recall', '/v1/host/deliveries']);
+const messagesPaths = new Set(['/v1/messages', '/anthropic/v1/messages', '/anthropic/v1/models']);
 const hopHeaders = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
 
 const server = http.createServer((req, res) => {
@@ -50,7 +51,8 @@ const server = http.createServer((req, res) => {
     res.writeHead(400, {'Content-Type':'application/json'});
     res.end('{"detail":"OAuth requires a configured HTTPS public origin"}');return;
   }
-  const chat = bearerPaths.has(path) || mcp;
+  const nativeMessages = messagesPaths.has(path);
+  const chat = bearerPaths.has(path) || mcp || nativeMessages;
   if (mcp && req.headers.origin) {
     let originOK = false;
     try { originOK = new URL(req.headers.origin).host === req.headers.host; } catch {}
@@ -93,7 +95,8 @@ const server = http.createServer((req, res) => {
       res.writeHead(403); res.end('Same-origin JSON required'); return;
     }
   }
-  if (chat && !mcp && !req.headers.authorization?.startsWith('Bearer ')) {
+  if (chat && !mcp && !req.headers.authorization?.startsWith('Bearer ')
+      && !(nativeMessages && !req.headers.authorization && req.headers['x-api-key'])) {
     res.writeHead(401); res.end('Bearer token required'); return;
   }
   const backend = chat || oauth;

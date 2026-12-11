@@ -78,6 +78,7 @@
   "src/serein/adapters/reranker.py",
   "src/serein/api/__init__.py",
   "src/serein/api/arc_pages.py",
+  "src/serein/api/anthropic_messages.py",
   "src/serein/api/chat.py",
   "src/serein/api/responses.py",
   "src/serein/api/companion.py",

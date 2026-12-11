@@ -10,12 +10,13 @@ from threading import Lock
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..application import Application
 from ..core.reader import Reader
+from .anthropic_messages import MESSAGES_PATHS
 
 
 class RecallRequest(BaseModel):
@@ -126,7 +127,10 @@ def create_app(settings, *, token: str, live: bool=False, token_file: Path | Non
     for path in ('/serein/mcp', '/serein/mcp/', '/mcp', '/mcp/'):
         app.router.routes.append(Route(path, endpoint=AuthenticatedMCP()))
 
-    def authorize(authorization: str = Header(default='')):
+    def authorize(request: Request, authorization: str = Header(default=''), x_api_key: str = Header(default='')):
+        native = request.url.path in MESSAGES_PATHS
+        if native and not authorization and x_api_key:
+            authorization = 'Bearer ' + x_api_key
         expected = 'Bearer ' + current_token()
         if not hmac.compare_digest(authorization.encode(), expected.encode()):
             raise HTTPException(401, 'Authentication required', headers={'WWW-Authenticate':'Bearer'})

@@ -152,6 +152,7 @@ export function UsageGuide({ onOpenSettingsTab, initialPage }) {
       <h4>聊天 API · OpenAI 兼容</h4>
       <p>接口类型选 OpenAI 兼容，<strong>Base URL</strong> 填 <code>http://公网IP:网关端口/v1</code>，使用域名时填 <code>https://你的域名/v1</code>；<strong>API Key</strong> 填完整的 Gateway Key，密钥输入框不用加 <code>Bearer </code> 前缀。聊天客户端可拉取已配置的全部上游模型。</p>
       <p>客户端 Base URL 填到网关的 <code>/v1</code>，密钥填 Gateway Key。手动请求使用 <code>GET /v1/models</code> 获取模型，聊天可用 <code>POST /v1/chat/completions</code> 或 <code>POST /v1/responses</code>，请求头为 <code>Authorization: Bearer &lt;Gateway Key&gt;</code>。</p>
+      <p>Anthropic Messages 客户端可用 <code>https://你的域名/anthropic</code>，密钥仍填 Gateway Key。手动请求使用 <code>POST /anthropic/v1/messages</code> 和 <code>x-api-key</code>，模型须配置为 Anthropic Messages 上游。</p>
       <p>想同时用 OpenAI 的思考和记忆工具时，可在客户端选择 OpenAI Responses 协议，聊天地址仍填 Serein 网关，MCP 另连 <code>/serein/mcp</code>。所选上游也须支持 Responses。</p>
       <h4>MCP · Streamable HTTP</h4>
       <p><strong>服务器 URL</strong> 填 <code>https://你的域名/serein/mcp</code>，<strong>传输类型</strong> 选 <code>Streamable HTTP</code>。支持 OAuth 的客户端把身份验证选为 <strong>OAuth</strong>；浏览器打开 Serein 授权页后，手动输入 Gateway Key 并确认。OAuth 要求 HTTPS 域名，同机 <code>localhost</code> 例外；不要把 Key 写进 URL。</p>

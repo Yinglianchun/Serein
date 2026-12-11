@@ -103,10 +103,11 @@ async function withModelSettings(run,initial={}) {
 test('catalog saves tolerate incompatible pipeline fields and preserve pending configuration edits',async()=>{
   await withModelSettings(async({app,state,saves,field,type,click,clipboard,keyActions,rejectNextSave})=>{
     assert.deepEqual(keyActions,[]);
-    await click('复制 Base URL');
+    await click('复制 OpenAI 地址');
+    await click('复制 Anthropic 地址');
     await click('复制 Gateway Key');
     await click('更换 Gateway Key');
-    assert.deepEqual(clipboard,['https://synthetic.invalid/v1','synthetic-clipboard-key']);
+    assert.deepEqual(clipboard,['https://synthetic.invalid/v1','https://synthetic.invalid/anthropic','synthetic-clipboard-key']);
     assert.deepEqual(keyActions,['copy','rotate']);
     assert.doesNotMatch(document.body.textContent,/synthetic-clipboard-key/);
     await click('添加上游');

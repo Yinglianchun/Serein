@@ -27,6 +27,11 @@ test('gateway separates web auth from API auth, saves settings and streams respo
     if(req.url.startsWith('/.well-known/oauth-') || ['/authorize','/token','/register'].includes(req.url)){
       res.writeHead(req.url==='/register'?201:200,{'Content-Type':'application/json'});res.end('{"oauth":true}');return;
     }
+    if(req.url==='/anthropic/v1/messages'){
+      if(req.headers['x-api-key']!=='synthetic-api-key'){res.writeHead(401);res.end('{}');return;}
+      res.writeHead(200,{'Content-Type':'text/event-stream'});
+      res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n');return;
+    }
     if(req.headers.authorization!=='Bearer '+readFileSync(join(dir,'token'),'utf8').trim()){res.writeHead(401);res.end('{}');return;}
     if(req.url==='/v1/extensions/resume'){
       let raw='';req.on('data',chunk=>raw+=chunk);req.on('end',()=>{
@@ -110,6 +115,12 @@ test('gateway separates web auth from API auth, saves settings and streams respo
       assert.ok([200,201].includes(response.status));
       assert.ok(requests.some(r=>r.path===path&&r.method===method&&r.forwardedHost==='memory.example'&&r.forwardedProto==='https'));
     }
+    const nativePath=base+'/anthropic/v1/messages';
+    const nativeMessages=await fetch(nativePath,{method:'POST',headers:{'x-api-key':'synthetic-api-key','Content-Type':'application/json'},body:'{}'});
+    assert.equal(nativeMessages.status,200);
+    assert.equal(await nativeMessages.text(),'event: message_stop\ndata: {"type":"message_stop"}\n\n');
+    assert.equal((await fetch(nativePath,{method:'POST',headers:{'x-api-key':'wrong'}})).status,401);
+    assert.equal((await fetch(base+'/v1/models',{headers:{'x-api-key':'synthetic-api-key'}})).status,401);
     const auth={Authorization:basic('password-one')};
     const page=await fetch(base,{headers:auth});assert.equal(page.status,200);
     assert.ok(!(await page.text()).includes('synthetic-api-key'));

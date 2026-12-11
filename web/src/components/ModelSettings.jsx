@@ -25,7 +25,9 @@ const taskLinks = {
 };
 
 function GatewayConnection() {
-  const baseUrl = `${window.location.origin}/v1`;
+  const origin = window.location.origin;
+  const baseUrl = `${origin}/v1`;
+  const anthropicUrl = `${origin}/anthropic`;
   const [status, setStatus] = useState("");
   const [working, setWorking] = useState(false);
 
@@ -88,8 +90,11 @@ function GatewayConnection() {
 
   return <section className="settings-group" aria-label="聊天客户端接入">
     <div className="settings-group__heading"><h3>聊天客户端接入</h3></div>
-    <div className="settings-field"><span>Base URL</span><code>{baseUrl}</code>
-      <button type="button" disabled={working} onClick={()=>copy("Base URL", async()=>baseUrl)}>复制 Base URL</button>
+    <div className="settings-field"><span>OpenAI Base URL</span><code>{baseUrl}</code>
+      <button type="button" disabled={working} onClick={()=>copy("OpenAI Base URL", async()=>baseUrl)}>复制 OpenAI 地址</button>
+    </div>
+    <div className="settings-field"><span>Anthropic Base URL</span><code>{anthropicUrl}</code>
+      <button type="button" disabled={working} onClick={()=>copy("Anthropic Base URL", async()=>anthropicUrl)}>复制 Anthropic 地址</button>
     </div>
     <div className="settings-field"><span>Gateway Key</span><span aria-label="密钥已隐藏">••••••••••••</span>
       <div className="settings-actions">
