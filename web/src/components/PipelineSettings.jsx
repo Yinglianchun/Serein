@@ -264,7 +264,7 @@ export function PipelineSettings({onOpenSummary,active=true}) {
     </dialog>
     <dialog ref={restoreDialog} className="agent-guide" aria-labelledby="pipeline-restore-title">
       <h3 id="pipeline-restore-title">恢复全部启用边界外的旧原话？</h3>
-      <p>将这批旧原话全部放回整理池（当前 {(work?.auto_boundary_originals||0).toLocaleString()} 条），并请求后台整理。后续模型调用可能产生费用；已结算和主动跳过的原话不会重跑。</p>
+      <p>将全库启用边界外的旧原话全部放回整理池（当前 {(work?.auto_boundary_originals||0).toLocaleString()} 条），并请求后台整理。后续模型调用可能产生费用；已结算和主动跳过的原话不会重跑。</p>
       {restoreError&&<p role="alert" className="import-error">{restoreError}</p>}
       <div className="settings-actions"><button type="button" onClick={()=>restoreDialog.current.close()}>取消</button><button type="button" disabled={busy||running} onClick={restoreBoundary} aria-label="确认恢复并整理" title="确认恢复并整理">恢复</button></div>
     </dialog>

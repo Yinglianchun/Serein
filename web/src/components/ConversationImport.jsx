@@ -109,8 +109,10 @@ export function ConversationImport({active=true}) {
     {job&&<div className="import-preview">
       <p><strong>{job.filename}</strong> · {job.format==='operit'?'Operit 记忆库':`${job.sessions} 个对话`} · {job.total} 条</p>
       {job.format!=='operit'&&job.status==='completed'&&job.inserted>0&&<p className="import-help">{job.event_boundary_active
-        ?(job.summary_choice==='skip'?'已跳过，原话仍可搜索。':'这份文件已归档，尚未加入整理。')+' 点“摘要”只放行这份文件，从头整理。“跳过”保留原话。'
-        :'这份文件已加入整理池，可继续后台摘要。'} 后台也可能处理其他已入队的原话，模型调用可能产生费用。</p>}
+        ?(job.summary_choice==='skip'?'已跳过，原话仍可搜索。':'这份文件已归档，尚未加入整理。')+' 点“摘要”只放行这份文件，从头整理符合条件的原话。“跳过”保留原话。'
+        :job.auto_boundary_originals>0
+          ?`这份文件已放行，但有 ${job.auto_boundary_originals} 条原话早于自动摘要启用边界，仍受保护。点“继续”不会处理这些原话。下方“恢复”会放行全库启用边界外的旧原话，不限于这份文件。`
+          :'这份文件已加入整理池，可继续后台摘要。'} 后台也可能处理其他已入队的原话，模型调用可能产生费用。</p>}
       {job.warnings.map((message,index)=><p key={index} className="import-help">{message}</p>)}
       <details><summary>查看内容预览</summary>{job.preview.map((item,index)=><blockquote key={index}>
         <strong>{item.title || (item.role==='user'?'用户':'AI')}</strong><p>{item.text}</p></blockquote>)}</details>

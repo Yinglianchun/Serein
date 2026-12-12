@@ -525,6 +525,36 @@ def test_legacy_import_without_archived_marker_stays_released(settings):
 
 
 
+def test_released_import_reports_only_its_own_auto_boundary(settings):
+    from serein.work_tasks import work
+    client=TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'})
+
+    def upload(name, count):
+        data=client.post('/v1/imports/preview',json={'filename':name,'content':json.dumps(messages(count))}).json()
+        task=client.post(f"/v1/imports/{data['id']}/continue").json()
+        asyncio.run(work(settings,'import:'+data['id'],task['arguments']))
+        return data['id']
+
+    def summarize(identifier):
+        receipt=client.post(f'/v1/imports/{identifier}/summarize').json()
+        assert receipt['released']
+        return asyncio.run(work(settings,'pipeline',receipt['task']['arguments']))
+
+    client.patch('/v1/settings',json={'pipeline':{'auto_enabled':False}}).raise_for_status()
+    old=upload('old.json',2)
+    client.patch('/v1/settings',json={'pipeline':{'auto_enabled':True}}).raise_for_status()
+    assert client.get('/v1/imports').json()['items'][0]['event_boundary_active']
+    assert summarize(old)['status']=='current'
+
+    new=upload('extended.json',4)  # first two are duplicates of the protected originals
+    task=summarize(new)
+    items={item['id']:item for item in client.get('/v1/imports').json()['items']}
+    assert not items[old]['event_boundary_active']
+    assert items[old]['auto_boundary_originals']==2
+    assert items[new]['auto_boundary_originals']==0
+    assert set(router_texts(task))=={'  original 2\n','  original 3\n'}
+
+
 def test_import_summary_choice_runs_without_automatic_switch(settings):
     from serein.work_tasks import work, status
     client=TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'})

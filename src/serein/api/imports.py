@@ -26,12 +26,23 @@ def routes(settings,auth):
     def listing():
         entries=list_imports(settings.database)
         with Store(settings.database,read_only=True) as store:
+            boundaries=dict(store.conn.execute("""
+                SELECT upload_id,released FROM pipeline_import_boundaries
+                WHERE upload_id IN (SELECT value FROM json_each(?))""",
+                (json.dumps([entry['id'] for entry in entries]),)))
+            # One grouped count per poll, only for released files on this page.
+            released=[key for key,value in boundaries.items() if value]
+            protected=dict(store.conn.execute("""
+                SELECT json_extract(r.metadata_json,'$.import_upload_id') AS upload_id,count(*)
+                FROM raw_processing p JOIN raw_events r ON r.id=p.raw_id
+                WHERE p.outcome='auto_boundary' AND upload_id IN (SELECT value FROM json_each(?))
+                GROUP BY upload_id""",(json.dumps(released),))) if released else {}
             for entry in entries:
+                entry['auto_boundary_originals']=protected.get(entry['id'],0)
                 entry['task']=read_status(store,'import:'+entry['id'])
                 choice=store.conn.execute('SELECT value_json FROM background_state WHERE name=?',('import-choice:'+entry['id'],)).fetchone()
                 entry['summary_choice']=json.loads(choice[0])['choice'] if choice else None
-                entry['event_boundary_active']=store.conn.execute(
-                    'SELECT 1 FROM pipeline_import_boundaries WHERE upload_id=? AND released=0',(entry['id'],)).fetchone() is not None
+                entry['event_boundary_active']=boundaries.get(entry['id'])==0
             tags={row['status']:row['n'] for row in store.conn.execute('SELECT status,COUNT(*) n FROM import_tag_jobs GROUP BY status')}
             failures=[dict(row) for row in store.conn.execute("SELECT document_id,error FROM import_tag_jobs WHERE status='failed' LIMIT 20")]
         return {'items':entries,'tagging':tags,'tagging_errors':failures}

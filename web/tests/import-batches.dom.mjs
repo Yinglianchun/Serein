@@ -122,8 +122,13 @@ try{
   const notice=()=>document.querySelector('[role="status"]').textContent;
   await act(async()=>{button('跳过这份文件，保留原话').click();await wait();});
   assert.match(notice(),/跳过/);
+  job.auto_boundary_originals=75;
   await act(async()=>{button('立即从头摘要（后台）').click();await wait();});
   assert.match(notice(),/排队/);
+  assert.match(document.body.textContent,/75 条原话.*启用边界.*恢复.*全库.*费用/);
+  job.auto_boundary_originals=0;
+  await act(async()=>{await poll();});
+  assert.doesNotMatch(document.body.textContent,/启用边界/);
   await act(async()=>{button('继续后台摘要').click();await wait();});
   assert.match(notice(),/正在整理/);
   console.log('PASS import DOM: opt-in, request body, running controls, ETA, pause/reload, database rejection and normal previews');
