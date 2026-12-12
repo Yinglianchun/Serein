@@ -1,6 +1,6 @@
 // Synthetic browser/DOM fixture. Every fetch is intercepted; no backend calls.
 export const fixture = {
-  requests: [], fail: false, hold: false, pending: [],
+  pages: [], requests: [], fail: false, hold: false, pending: [],
   scenes: [false, null, true].map((manual, index) => ({
     source_id: `scene_synthetic_${index}`, title: `Synthetic archive ${index}`,
     date: '2026-10-10', content: 'Exact synthetic authored body', author: 'Fixture',
@@ -12,7 +12,14 @@ export const fixture = {
 window.fetch = async (input, options = {}) => {
   const path = String(input);
   const reply = (data, status = 200) => ({ok: status >= 200 && status < 300, status, json: async () => data});
-  if (path === '/__serein/live/memory-scenes') return reply({status:'ok',scenes:fixture.scenes,edges:[]});
+  if (path === '/__serein/live/memory-page') {
+    const { kind, view, selection, page } = JSON.parse(options.body);
+    fixture.pages.push({kind, view, page, selection});
+    if (fixture.holdView === view) await new Promise(resolve => {fixture.pending.push(resolve);});
+    const scenes = fixture.scenes.filter(scene => view === 'all' || (view === 'sunken') === (scene.storage_status === 'archived'));
+    if (selection) return reply({selection: scenes.map(row => ({id: row.source_id, updated_at: row.updated_at}))});
+    return reply({status:'ok', scenes:scenes.slice((page-1)*50,page*50), edges:[], page, limit:50, counts:{all:fixture.scenes.length}, count:scenes.length});
+  }
   if (path.startsWith('/__serein/personal')) return reply({items:[],has_more:false});
   if (path === '/__serein/settings') return reply({identity:{user_name:'User',ai_name:'Fixture'},features:{favorites:false}});
   if (path.startsWith('/__serein/live/fact-events')) return reply({items:[],count:0});

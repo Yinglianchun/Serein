@@ -51,8 +51,9 @@ export async function loadPersonalScope(scope) {
   return loaded;
 }
 
-export function initializePersonal() {
-  if (!ready) ready = (async () => {
+let migration;
+export function importLegacyPersonal() {
+  if (!migration) migration = (async () => {
     if (!window.localStorage.getItem(importKey)) {
       const legacy = legacyRecords();
       if (legacy.length) window.localStorage.setItem("serein.personal.legacy-backup.v1", JSON.stringify(legacy));
@@ -61,6 +62,13 @@ export function initializePersonal() {
       }
       window.localStorage.setItem(importKey, "1");
     }
+  })().catch(error => { migration = undefined; throw error; });
+  return migration;
+}
+
+export function initializePersonal() {
+  if (!ready) ready = (async () => {
+    await importLegacyPersonal();
     await Promise.all(["favorite", "annotation", "recall_review", "recall_simulation"].map(loadPersonalScope));
     window.localStorage.setItem(reviewKey, JSON.stringify(Object.fromEntries(personalRows("recall_review").map(r => [r.key, r.value]))));
     window.localStorage.setItem(simulationKey, JSON.stringify({ schemaVersion: 3, labels: personalRows("recall_simulation").map(r => r.value) }));
@@ -71,11 +79,11 @@ export function initializePersonal() {
 
 export const personalRows = scope => [...records.values()].filter(r => r.scope === scope && !r.deleted);
 
-export async function savePersonal(scope, key, value, documentId = null, deleted = false) {
-  await initializePersonal();
+export async function savePersonal(scope, key, value, documentId = null, deleted = false, revision) {
+  if (revision === undefined) await initializePersonal();
   const previous = records.get(`${scope}:${key}`);
   const row = await request("", { scope, key, value, document_id: documentId,
-    expected_revision: previous?.revision || 0, deleted });
+    expected_revision: revision ?? previous?.revision ?? 0, deleted });
   records.set(`${scope}:${key}`, row);
   window.localStorage.removeItem("serein.memory.live-cache-at.v1");
   return row;

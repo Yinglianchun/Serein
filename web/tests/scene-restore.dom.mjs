@@ -41,6 +41,27 @@ try {
   assert(fixture.requests.slice(-3).every(row=>row.expectedUpdatedAt.endsWith('-next-next')));
   assert(fixture.scenes.every(row=>row.storage_status==='active'));
   console.log('PASS Scene restore DOM: explicit opt-in for false/null/true, conflict retention, saving controls, archive isolation and refreshed versions');
+  fixture.scenes.push(...Array.from({length:100},(_,i)=>({...fixture.scenes[0],source_id:'extra_'+i})));
+  fixture.pages.length=0;
+  await click(button('全部'));
+  assert.equal(document.querySelectorAll('.scene-entry').length,50);
+  await click(document.querySelector('.scene-entry button'));
+  await click(button('下一页'));
+  await click(document.querySelector('.scene-entry button'));
+  assert(document.body.textContent.includes('已选 2 条'));
+  await click(button('下一页'));
+  assert.equal(document.querySelectorAll('.scene-entry').length,3);
+  assert(button('下一页').disabled);
+  assert.deepEqual(fixture.pages.map(r=>[r.kind,r.page]),[['scene',1],['scene',2],['scene',3]]);
+  await click(button('全选当前筛选'));
+  assert(document.body.textContent.includes('已选 103 条'));
+  fixture.holdView='sunken';
+  await click(button('已沉底'));
+  await click(button('全部'));
+  await act(async()=>{for(const resolve of fixture.pending) resolve(); await wait(30);});
+  assert.equal(document.querySelectorAll('.scene-entry').length,50);
+  assert(document.body.textContent.includes('已选 0 条'));
+  console.log('PASS Memory pagination: demand only, end page, cross-page selection and stale reply');
   await act(async()=>root.unmount());root=null;
 } finally {if(root)root.unmount();dom.window.close();await rm(directory,{recursive:true,force:true});}
 process.exit(0);

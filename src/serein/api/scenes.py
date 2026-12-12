@@ -12,6 +12,7 @@ from ..compat.events import Events
 from ..core.reader import Reader
 from ..core.store import digest,encode
 from ..deployment import identity
+from .memory_page import MemoryPage, select_page
 
 
 def routes(settings,services,auth):
@@ -37,36 +38,66 @@ def routes(settings,services,auth):
                 doc=obj['document'];items.append({**scene_payload(doc)['metadata'],'id':row[0],'name':doc['title']})
             return {'buckets':items[offset:offset+limit],'count':len(items),'offset':offset,'limit':limit,'include_archive':include_archive}
 
+    @router.post('/api/serein/memory-page')
+    def memory_page(body: MemoryPage):
+        with Reader(settings.database) as reader, reader.store.transaction():
+            try:
+                page = select_page(reader.store, body)
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from error
+            if 'ids' not in page:
+                return page
+            return {**scene_projection(reader, page.pop('ids')), **page}
+
     @router.post('/api/serein/memory-projection')
     def projection(body: dict):
-        names = identity(settings.database)
         with Reader(settings.database) as reader:
-            items=[]
-            marks={r['key']:json.loads(r['payload_json']) for r in reader.store.conn.execute("SELECT * FROM personal_records WHERE scope='favorite' AND deleted=0")}
-            annotations={}
-            for r in reader.store.conn.execute("SELECT * FROM personal_records WHERE scope='annotation' AND deleted=0 ORDER BY created_at,key"):
-                annotations.setdefault(r['document_id'],[]).append({**json.loads(r['payload_json']),'id':r['key'],'revision':r['revision']})
-            for row in reader.store.conn.execute("SELECT id FROM documents WHERE kind='scene' AND lifecycle!='deleted'"):
-                obj=reader.read(row[0],with_evidence=False);doc=obj['document'];meta=scene_payload(doc)['metadata']
-                items.append({'source_id':row[0],'title':doc['title'],'date':str(meta.get('date') or meta.get('event_date') or meta.get('created') or '')[:10],
-                    'content':doc['body_md'].strip(),'author':str(meta.get('author') or names['ai_name']),'object_kind':'scene',
-                    'status':'已沉底' if obj['status']=='archived' else '可浮现','storage_status':obj['status'],
-                    'type':meta['type'],'active':meta['active'],'scene_status':meta['scene_status'],'status_consistent':True,
-                    'bucket_domain':canonical_domain(meta),
-                    'self_anchor':bool(meta.get('self_anchor') or meta.get('migration_source_self_anchor')),
-                    'favorite':marks.get(row[0],{}).get('favorite',False),'annotations':annotations.get(row[0],[]),
-                    'updated_at':doc['updated_at'],'scene_cues':meta.get('scene_cues') or [],'content_hash':digest(doc['body_md'].strip()),
-                    'evidence_count':reader.store.conn.execute('SELECT count(*) FROM evidence_bindings WHERE document_id=? AND active=1',(row[0],)).fetchone()[0]})
-            # Only edges with current endpoint snapshots may reach the UI.
-            edges=[]
-            for row in reader.store.conn.execute("SELECT * FROM scene_relations WHERE active=1 AND lifecycle='active'"):
-                edge=json.loads(row['metadata_json'])
-                owners=[reader.read(row[field],kind='scene',with_evidence=False) for field in ('source_scene_id','target_scene_id')]
-                if not all(o['readable'] and o['status']=='active' for o in owners):continue
-                from ..compat.germany.scene_linker import SceneEdgeStore
-                if not SceneEdgeStore._current_edge_error(edge,*(scene_payload(obj['document']) for obj in owners)):
-                    edges.append({**edge,'source':row['source_scene_id'],'target':row['target_scene_id'],'graph_scope':'scene'})
-            return {'status':'ok','source':'Serein SQLite live','snapshotId':digest(json.dumps(items,sort_keys=True)), 'scenes':items,'edges':edges}
+            return scene_projection(reader)
+
+    def scene_projection(reader, ids=None):
+        names = identity(settings.database)
+        conn = reader.store.conn
+        items = []
+        slots = ','.join('?' for _ in ids) if ids else 'NULL'
+        scope = f' AND document_id IN ({slots})' if ids is not None else ''
+        marks = {r['key']: r for r in conn.execute(
+            "SELECT * FROM personal_records WHERE scope='favorite'" + scope, ids or [])}
+        annotations = {}
+        for r in conn.execute("SELECT * FROM personal_records WHERE scope='annotation' AND deleted=0"
+                              + scope + " ORDER BY created_at,key", ids or []):
+            annotations.setdefault(r['document_id'], []).append({**json.loads(r['payload_json']), 'id':r['key'], 'revision':r['revision']})
+        keys = ids if ids is not None else [r[0] for r in conn.execute(
+            "SELECT id FROM documents WHERE kind='scene' AND lifecycle!='deleted'")]
+        for key in keys:
+            mark = marks.get(key)
+            obj=reader.read(key,with_evidence=False);doc=obj['document'];meta=scene_payload(doc)['metadata']
+            items.append({'source_id':key,'title':doc['title'],'date':str(meta.get('date') or meta.get('event_date') or meta.get('created') or '')[:10],
+                'content':doc['body_md'].strip(),'author':str(meta.get('author') or names['ai_name']),'object_kind':'scene',
+                'status':'已沉底' if obj['status']=='archived' else '可浮现','storage_status':obj['status'],
+                'type':meta['type'],'active':meta['active'],'scene_status':meta['scene_status'],'status_consistent':True,
+                'bucket_domain':canonical_domain(meta),
+                'self_anchor':bool(meta.get('self_anchor') or meta.get('migration_source_self_anchor')),
+                'favorite':bool(mark and not mark['deleted'] and json.loads(mark['payload_json']).get('favorite')),'annotations':annotations.get(key,[]),
+                'updated_at':doc['updated_at'],'scene_cues':meta.get('scene_cues') or [],'content_hash':digest(doc['body_md'].strip()),
+                'evidence_count':reader.store.conn.execute('SELECT count(*) FROM evidence_bindings WHERE document_id=? AND active=1',(key,)).fetchone()[0]})
+            if ids is not None:
+                items[-1]['favorite_revision'] = mark['revision'] if mark else 0
+        # Only edges with current endpoint snapshots may reach the UI.
+        edges=[]
+        related_titles = {}
+        edge_scope = f' AND (source_scene_id IN ({slots}) OR target_scene_id IN ({slots}))' if ids is not None else ''
+        for row in conn.execute("SELECT * FROM scene_relations WHERE active=1 AND lifecycle='active'" + edge_scope, (ids or []) * 2):
+            edge=json.loads(row['metadata_json'])
+            owners=[reader.read(row[field],kind='scene',with_evidence=False) for field in ('source_scene_id','target_scene_id')]
+            if not all(o['readable'] and o['status']=='active' for o in owners):continue
+            from ..compat.germany.scene_linker import SceneEdgeStore
+            if not SceneEdgeStore._current_edge_error(edge,*(scene_payload(obj['document']) for obj in owners)):
+                edges.append({**edge,'source':row['source_scene_id'],'target':row['target_scene_id'],'graph_scope':'scene'})
+                if ids is not None:
+                    for owner in owners:
+                        doc = owner['document']
+                        related_titles[doc['id']] = doc['title']
+        return {**({'relatedTitles': related_titles} if ids is not None else {}), 'status':'ok','source':'Serein SQLite live','snapshotId':digest(json.dumps(items,sort_keys=True)), 'scenes':items,'edges':edges}
 
     @router.post('/v1/tools/call')
     async def call_tool(body: dict):

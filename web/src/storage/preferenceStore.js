@@ -7,17 +7,6 @@ async function request(path = '', options = {}) {
   return result;
 }
 
-export async function loadPreferences(signal) {
-  const rows = [];
-  for (let offset = 0; ;) {
-    const page = await request(`?scope=preference&offset=${offset}`, { signal });
-    rows.push(...page.items);
-    if (!page.has_more) break;
-    offset = page.next_offset;
-  }
-  return rows.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-}
-
 export function savePreference(row, value, deleted = false) {
   return request('', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },

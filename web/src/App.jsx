@@ -55,6 +55,7 @@ export function App() {
   }, []);
   const [notice, setNotice] = useState("");
   const [awakeEntry, setAwakeEntry] = useState(() => window.location.hash === "#awake" ? "content" : "cover");
+  const memoryPosition = useRef(null);
   const settingsOrigin = useRef("醒来");
   const [gardenTransition, setGardenTransition] = useState(() => readAreaFromHash() === "花园" ? "loading" : "idle");
   const pendingNavigation = useRef(null);
@@ -174,7 +175,7 @@ export function App() {
       </section>}
 
       <section className="memory-page" aria-label="记忆" hidden={activeArea !== "记忆"}>
-        {activeArea === "记忆" ? <MemoryPage /> : null}
+        {activeArea === "记忆" ? <MemoryPage position={memoryPosition} /> : null}
         <Sidebar
           activeArea={activeArea}
           onNavigate={navigateTo}

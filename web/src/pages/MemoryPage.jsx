@@ -1,6 +1,6 @@
 import { EventMailboxSelect } from "../components/EventMailboxSelect.jsx";
 import { identityName, instanceSettings } from "../storage/instanceStore.js";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Archive,
   ArrowCounterClockwise,
@@ -24,20 +24,19 @@ import {
 } from "@phosphor-icons/react";
 import { createUuid } from "../utils/createUuid.js";
 import { defaultAnnotationIdentity } from "../data/memory.js";
-import { savePersonal, loadPersonalScope } from "../storage/personalStore.js";
+import { savePersonal, importLegacyPersonal } from "../storage/personalStore.js";
 import { canonicalDomainPolicies } from "../data/basement.js";
 import {
-  loadMemorySnapshot,
-  readMemoryScenes,
-  storeMemoryScenes,
+  mergeLiveMemoryProjection,
   tombstoneMemoryScenes,
 } from "../storage/memoryStore.js";
 import { MarkdownProjection } from "../components/MarkdownProjection.jsx";
 import { SceneCueEditor } from "../components/SceneCueEditor.jsx";
 import { SceneEvidenceEditor } from "../components/SceneEvidenceEditor.jsx";
 import { PreferenceNotes } from "../components/PreferenceNotes.jsx";
-import { compareFactEventsByEnd, factEventTimeLabel } from "../utils/factEventTime.js";
-import { applyEventBatch, runEventBatch } from "../utils/eventBatch.js";
+import { MemoryPager, readMemoryPage } from "../components/MemoryPager.jsx";
+import { factEventTimeLabel } from "../utils/factEventTime.js";
+import { runEventBatch } from "../utils/eventBatch.js";
 import { formatSourceTime } from "../utils/sourceTime.js";
 
 const relationLabels = {
@@ -92,82 +91,10 @@ function sereinSourceIdForScene(scene) {
 }
 
 const memoryTypeLabels = { scene: "Scene", event: "事件", fact: "事实", preference: "喜好" };
-const factEventCacheKey = "serein.memory.fact-events.v2";
-const factEventCacheMaxAgeMs = 5 * 60 * 1000;
-let factEventListLoadInFlight = null;
-
-function factEventSummary(item) {
-  if (!item || typeof item !== "object") return null;
-  const { source_refs: _sourceRefs, ...summary } = item;
-  return summary.item_id ? summary : null;
-}
-
 function factEventSourceCount(item) {
   if (Array.isArray(item?.source_refs)) return item.source_refs.length;
   const count = Number(item?.source_count);
   return Number.isFinite(count) && count >= 0 ? count : 0;
-}
-
-function readFactEventCache() {
-  try {
-    const payload = JSON.parse(window.localStorage.getItem(factEventCacheKey));
-    if (!payload || !Array.isArray(payload.fact) || !Array.isArray(payload.event)) return null;
-    return {
-      cachedAt: Number(payload.cachedAt) || 0,
-      items: {
-        fact: payload.fact.map(factEventSummary).filter(Boolean),
-        event: payload.event.map(factEventSummary).filter(Boolean),
-      },
-    };
-  } catch {
-    return null;
-  }
-}
-
-function storeFactEventCache(items) {
-  try {
-    window.localStorage.setItem(factEventCacheKey, JSON.stringify({
-      cachedAt: Date.now(),
-      fact: items.fact.map(factEventSummary).filter(Boolean),
-      event: items.event.map(factEventSummary).filter(Boolean),
-    }));
-  } catch {
-    // Live reads remain available when browser storage is full or disabled.
-  }
-}
-
-async function requestFactEvents({ type, status, query = "", includeSources = false, signal }) {
-  const items = [];
-  let offset = 0;
-  do {
-    const response = await fetch("/__serein/live/fact-events", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ type, status, query, includeSources, limit: 500, offset }),
-      signal,
-    });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.message || payload.error || "读取失败");
-    const page = Array.isArray(payload.items) ? payload.items : [];
-    items.push(...page);
-    offset += page.length;
-    if (!page.length || offset >= Number(payload.count || 0)) break;
-  } while (true);
-  return items;
-}
-
-function loadFactEventLists() {
-  if (!factEventListLoadInFlight) {
-    factEventListLoadInFlight = Promise.all(["fact", "event"].map(async (type) => [
-      type,
-      (await Promise.all(["active", "archived"].map((status) => (
-        requestFactEvents({ type, status })
-      )))).flat(),
-    ]))
-      .then((entries) => Object.fromEntries(entries))
-      .finally(() => { factEventListLoadInFlight = null; });
-  }
-  return factEventListLoadInFlight;
 }
 
 function sceneExcerpt(body) {
@@ -180,12 +107,12 @@ function sourceTimeLabel(value) {
 }
 
 function FactEventDetail({ item, onClose, onRevised, onStatusChanged, onDeleted, onFavoriteChanged }) {
-  const [favorite,setFavorite] = useState(false);
-  const [favoriteReady,setFavoriteReady] = useState(false);
-  useEffect(()=>{let active=true;loadPersonalScope('favorite').then(rows=>{if(active){setFavorite(!!rows.find(row=>row.key===item.item_id)?.value.favorite);setFavoriteReady(true);}}).catch(()=>{});return()=>{active=false;};},[item.item_id]);
+  const [favorite, setFavorite] = useState(Boolean(item.favorite));
+  const [revision, setRevision] = useState(item.favorite_revision);
+  const [favoriteReady, setFavoriteReady] = useState(true);
   async function toggleFavorite() {
     setFavoriteReady(false);
-    try {const row=await savePersonal('favorite',item.item_id,{favorite:!favorite},item.item_id);setFavorite(row.value.favorite);onFavoriteChanged(item.item_id,row.value.favorite);}
+    try {const row=await savePersonal('favorite',item.item_id,{favorite:!favorite},item.item_id,false,revision);setFavorite(row.value.favorite);setRevision(row.revision);onFavoriteChanged();}
     catch(error){setMessage(error.message);setState('error');}
     finally{setFavoriteReady(true);}
   }
@@ -450,7 +377,7 @@ function SceneDomainEditor({ scene, onSaved }) {
   );
 }
 
-export function MemoryPage() {
+export function MemoryPage({ position }) {
   const [exporting,setExporting]=useState(false);
   async function exportMemories() {
     setExporting(true);
@@ -477,37 +404,30 @@ export function MemoryPage() {
         const related=relatedScenesFor(scene).filter(item=>item.id!==remove);
         return {...scene,relatedScenes:related,relatedSceneIds:related.map(item=>item.id),relationCount:related.length};
       });
-      setSceneRecords(updated);storeMemoryScenes(updated);setSceneActionState("success");setSceneActionMessage("已移除关联，记忆正文保留。");
+      setSceneRecords(updated);setSceneActionState("success");setSceneActionMessage("已移除关联，记忆正文保留。");
     } catch {setSceneActionState("error");setSceneActionMessage("关联未完整移除，请刷新后重试。");}
   }
-  const initialFactEventCache = useMemo(readFactEventCache, []);
-  const [sceneRecords, setSceneRecords] = useState(readMemoryScenes);
-  const [memoryType, setMemoryType] = useState(() => window.location.hash === "#preferences" ? "preference" : "scene");
-  useEffect(() => {
-    const sync = () => setMemoryType(current => window.location.hash === "#preferences"
-      ? "preference" : current === "preference" ? "scene" : current);
-    window.addEventListener("hashchange", sync);
-    return () => window.removeEventListener("hashchange", sync);
-  }, []);
-  const [favoriteIds,setFavoriteIds]=useState(()=>new Set());
-  const [favoriteLoadState,setFavoriteLoadState]=useState('loading');
-  const [favoriteError,setFavoriteError]=useState('');
-  const acceptFavorite=(id,favorite)=>setFavoriteIds(current=>{
-    const next=new Set(current);if(favorite)next.add(id);else next.delete(id);return next;
+  const [cursor, setCursor] = useState(() => {
+    const locate = window.localStorage.getItem("serein.memory.open-source-id") || "";
+    const kind = window.location.hash === "#preferences" ? "preference" : "scene";
+    if (!locate && position?.current && (kind !== "preference" || position.current.kind === "preference")) {
+      return position.current;
+    }
+    return { kind, view: "all", query: "", page: 1, locate };
   });
-  const [factEvents, setFactEvents] = useState(initialFactEventCache?.items || { fact: [], event: [] });
-  const [factEventDetails, setFactEventDetails] = useState({});
-  const [factEventLoadState, setFactEventLoadState] = useState(initialFactEventCache ? "ready" : "loading");
-  const [factEventError, setFactEventError] = useState("");
-  const [factEventSearch, setFactEventSearch] = useState({
-    type: "",
-    query: "",
-    items: [],
-    state: "idle",
-    error: "",
-  });
-  const [query, setQuery] = useState("");
-  const [view, setView] = useState("all");
+  const { kind: memoryType, view, query } = cursor;
+  const [result, setResult] = useState(null);
+  const [sceneRecords, setSceneRecords] = useState([]);
+  const [detail, setDetail] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [version, setVersion] = useState(0);
+  const reload = () => setVersion(value => value + 1);
+  const stream = useRef(null);
+  const located = useRef(null);
+  const selectionRequest = useRef(null);
+  const sceneVersions = useRef(new Map());
+  const [selecting, setSelecting] = useState(false);
   const [selectedSceneId, setSelectedSceneId] = useState(null);
   const [selectedFactEventId, setSelectedFactEventId] = useState(null);
   const [editingSceneId, setEditingSceneId] = useState(null);
@@ -522,194 +442,99 @@ export function MemoryPage() {
   const [deleteConfirmationOpen, setDeleteConfirmationOpen] = useState(false);
   const [sceneActionState, setSceneActionState] = useState("idle");
   const [sceneActionMessage, setSceneActionMessage] = useState("");
-  const [pendingSourceSceneId, setPendingSourceSceneId] = useState(() => (
-    window.localStorage.getItem("serein.memory.open-source-id") || ""
-  ));
   const detailRef = useRef(null);
+
+  function navigate(changes) {
+    selectionRequest.current?.abort();
+    setSelecting(false);
+    setSceneActionMessage("");
+    setSelectedSceneId(null);
+    setSelectedFactEventId(null);
+    setDetail(null);
+    setDeleteConfirmationOpen(false);
+    setSceneRecords([]);
+    setResult(null);
+    setLoading(true);
+    setError("");
+    setCursor(current => ({ ...current, page: 1, locate: "", ...changes }));
+    stream.current?.scrollTo({ top: 0 });
+  }
+  const setQuery = value => navigate({ query: value });
+  const setView = value => navigate({ view: value });
+  const locateScene = locate => navigate({ kind: "scene", view: "all", query: "", locate });
+
+  useEffect(() => {
+    const sync = () => {
+      const pref = window.location.hash === "#preferences";
+      if (pref !== (memoryType === "preference")) switchMemoryType(pref ? "preference" : "scene");
+    };
+    const open = event => {
+      if (event.detail?.sourceId) locateScene(event.detail.sourceId);
+    };
+    window.addEventListener("hashchange", sync);
+    window.addEventListener("serein:open-memory-scene", open);
+    return () => {
+      window.removeEventListener("hashchange", sync);
+      window.removeEventListener("serein:open-memory-scene", open);
+    };
+  }, [memoryType]);
 
   useEffect(() => {
     setSelectedEventIds(new Set());
+    setSelectedSceneIds(new Set());
+    sceneVersions.current.clear();
     setEventAction({ busy: false, error: false, message: "" });
   }, [memoryType, query, view]);
 
-  useEffect(()=>{
-    let active=true;
-    const refresh=async()=>{
-      if(document.visibilityState==='hidden')return;
-      try {
-        const rows=await loadPersonalScope('favorite');
-        if(active){setFavoriteIds(new Set(rows.filter(row=>row.value.favorite).map(row=>row.document_id)));setFavoriteLoadState('ready');setFavoriteError('');}
-      }catch(error){if(active){setFavoriteLoadState('error');setFavoriteError(error.message);}}
-    };
-    refresh();document.addEventListener('visibilitychange',refresh);window.addEventListener('focus',refresh);
-    return()=>{active=false;document.removeEventListener('visibilitychange',refresh);window.removeEventListener('focus',refresh);};
-  },[memoryType]);
-
   useEffect(() => {
-    storeMemoryScenes(sceneRecords);
-  }, [sceneRecords]);
-
-  useEffect(() => {
-    let cancelled = false;
-    loadMemorySnapshot().then((snapshotScenes) => {
-      if (cancelled || !snapshotScenes?.length) return;
-      setSceneRecords(snapshotScenes);
-      setSelectedSceneId(null);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    const normalizedQuery = query.trim();
-    if (memoryType === "scene" || memoryType === "preference" || !normalizedQuery) {
-      setFactEventSearch({ type: "", query: "", items: [], state: "idle", error: "" });
-      return undefined;
-    }
-
+    if (cursor.kind === "preference") return;
     const controller = new AbortController();
-    const timer = window.setTimeout(async () => {
-      setFactEventSearch({ type: memoryType, query: normalizedQuery, items: [], state: "loading", error: "" });
+    const { signal } = controller;
+    async function load() {
       try {
-        const items = (await Promise.all((view === 'favorite' ? ['active','archived'] : [view === 'archived' ? 'archived' : 'active']).map(status=>requestFactEvents({
-          type: memoryType,
-          status,
-          query: normalizedQuery,
-          signal: controller.signal,
-        })))).flat();
-        setFactEventSearch({
-          type: memoryType,
-          query: normalizedQuery,
-          items,
-          state: "ready",
-          error: "",
-        });
-      } catch (error) {
-        if (error.name === "AbortError") return;
-        setFactEventSearch({
-          type: memoryType,
-          query: normalizedQuery,
-          items: [],
-          state: "error",
-          error: error.message || "暂时没有完成正文搜索。",
-        });
-      }
-    }, 180);
-
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [memoryType, query, view]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      const cacheIsFresh = initialFactEventCache
-        && Date.now() - initialFactEventCache.cachedAt < factEventCacheMaxAgeMs;
-      if (cacheIsFresh) return;
-      if (!initialFactEventCache) setFactEventLoadState("loading");
-      setFactEventError("");
-      try {
-        const nextItems = await loadFactEventLists();
-        if (!cancelled) {
-          setFactEvents(nextItems);
-          storeFactEventCache(nextItems);
-          setFactEventLoadState("ready");
+        await importLegacyPersonal();
+        if (signal.aborted) return;
+        const data = await readMemoryPage(cursor, signal);
+        if (signal.aborted) return;
+        setResult(data);
+        setError("");
+        if (position) position.current = { ...cursor, page: data.page, locate: "" };
+        if (cursor.kind === "scene") {
+          const scenes = mergeLiveMemoryProjection([], data);
+          setSceneRecords(scenes);
+          if (cursor.locate && located.current !== cursor) {
+            located.current = cursor;
+            window.localStorage.removeItem("serein.memory.open-source-id");
+            const target = scenes.find(scene => scene.id === cursor.locate);
+            if (target) setSelectedSceneId(target.id);
+            else setSceneActionMessage("没有找到这条 Scene。");
+          }
         }
-      } catch (error) {
-        if (!cancelled) {
-          if (!initialFactEventCache) setFactEventLoadState("error");
-          else setFactEventLoadState("ready");
-          setFactEventError(initialFactEventCache ? "" : (error.message || "暂时没有读到事实和事件。"));
-        }
+      } catch (err) {
+        if (!signal.aborted) setError(err.message);
+      } finally {
+        if (!signal.aborted) setLoading(false);
       }
-    };
-    load();
-    return () => { cancelled = true; };
-  }, [initialFactEventCache]);
+    }
+    let timer;
+    if (cursor.query.trim()) timer = window.setTimeout(load, 180);
+    else load();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [cursor, version, position]);
 
-  useEffect(() => {
-    const openFromRecall = (event) => {
-      const sourceId = String(event.detail?.sourceId || "").trim();
-      if (sourceId) setPendingSourceSceneId(sourceId);
-    };
-    window.addEventListener("serein:open-memory-scene", openFromRecall);
-    return () => window.removeEventListener("serein:open-memory-scene", openFromRecall);
-  }, []);
+  useEffect(() => () => selectionRequest.current?.abort(), []);
 
-  useEffect(() => {
-    if (!pendingSourceSceneId) return;
-    const matchingScene = sceneRecords.find((scene) => (
-      scene.sources?.some((source) => source.id === `manual_source:${pendingSourceSceneId}`)
-    ));
-    if (!matchingScene) return;
-    setSelectedSceneId(matchingScene.id);
-    setPendingSourceSceneId("");
-    window.localStorage.removeItem("serein.memory.open-source-id");
-  }, [pendingSourceSceneId, sceneRecords]);
-
-  const filteredScenes = useMemo(() => {
-    const normalizedQuery = query.trim().toLocaleLowerCase("zh-CN");
-    return sceneRecords.filter((scene) => {
-      const matchesView = view === "all"
-        || (view === "favorite" && scene.favorite)
-        || (view === "sunken" && scene.status === "已沉底")
-        || (view === "emergent" && scene.status === "可浮现");
-      const haystack = [
-        scene.title,
-        scene.excerpt,
-        ...scene.body,
-        ...scene.annotations.map((annotation) => `${annotation.author} ${annotation.content}`),
-      ].join(" ").toLocaleLowerCase("zh-CN");
-      return matchesView && (!normalizedQuery || haystack.includes(normalizedQuery));
-    });
-  }, [
-    query,
-    sceneRecords,
-    view,
-  ]);
-
-  const activeFactEvents = useMemo(() => {
-    if (memoryType === "scene") return [];
-    const normalizedQuery = query.trim().toLocaleLowerCase("zh-CN");
-    const searchIsCurrent = normalizedQuery
-      && factEventSearch.type === memoryType
-      && factEventSearch.query.toLocaleLowerCase("zh-CN") === normalizedQuery;
-    const candidates = searchIsCurrent ? factEventSearch.items : (normalizedQuery ? [] : factEvents[memoryType] || []);
-    return candidates.filter((item) => {
-      const matchesView = view === 'favorite' ? favoriteIds.has(item.item_id) && ['active','archived'].includes(item.status)
-        : view === "archived" ? item.status === "archived" : item.status === "active";
-      const haystack = `${item.title || ""} ${item.body || ""}`.toLocaleLowerCase("zh-CN");
-      return matchesView && (!normalizedQuery || haystack.includes(normalizedQuery));
-    }).sort(compareFactEventsByEnd);
-  }, [factEventSearch, factEvents, memoryType, query, view, favoriteIds]);
-  const factEventSearchIsCurrent = memoryType !== "scene"
-    && Boolean(query.trim())
-    && factEventSearch.type === memoryType
-    && factEventSearch.query.toLocaleLowerCase("zh-CN") === query.trim().toLocaleLowerCase("zh-CN");
-  const factEventSearching = memoryType !== "scene"
-    && Boolean(query.trim())
-    && (!factEventSearchIsCurrent || factEventSearch.state === "loading");
-  const factEventSearchError = factEventSearchIsCurrent && factEventSearch.state === "error"
-    ? factEventSearch.error
-    : "";
-  const factEventLoading = (view==='favorite' && favoriteLoadState==='loading') || (query.trim() ? factEventSearching : factEventLoadState === "loading");
-  const factEventDisplayError = view==='favorite' && favoriteError ? favoriteError : query.trim()
-    ? factEventSearchError
-    : (factEventLoadState === "error" ? factEventError : "");
-
-  const selectedScene = sceneRecords.find((scene) => scene.id === selectedSceneId) ?? null;
-  const selectedFactEvent = memoryType === "scene"
-    ? null
-    : factEventDetails[selectedFactEventId]
-      || activeFactEvents.find((item) => item.item_id === selectedFactEventId)
-      || (factEvents[memoryType] || []).find((item) => item.item_id === selectedFactEventId)
-      || null;
+  const counts = result?.counts || {};
+  const activeFactEvents = result?.items || [];
+  const selectedScene = sceneRecords.find(scene => scene.id === selectedSceneId) ?? null;
+  const selectedFactEvent = detail?.item_id === selectedFactEventId ? detail : null;
   const selectedSceneCount = selectedSceneIds.size;
-  const allFilteredScenesSelected = Boolean(filteredScenes.length)
-    && filteredScenes.every((scene) => selectedSceneIds.has(scene.id));
+  const pager = <MemoryPager result={result} disabled={selecting || eventAction.busy || sceneActionState === "saving"}
+    onPage={page => navigate({ page })} />;
+
+  useEffect(() => {
+    if (selectedSceneId) stream.current?.querySelector(".is-selected")?.scrollIntoView?.({ block: "nearest" });
+  }, [selectedSceneId]);
 
   useEffect(() => {
     if (!selectedScene) return undefined;
@@ -746,8 +571,9 @@ export function MemoryPage() {
   const toggleFavorite = async (sceneId) => {
     const scene = sceneRecords.find(item => item.id === sceneId);
     try {
-      const saved = await savePersonal("favorite", sereinSourceIdForScene(scene), { favorite: !scene.favorite }, sereinSourceIdForScene(scene));
-      updateScene(sceneId, () => ({ favorite: saved.value.favorite }));
+      const saved = await savePersonal("favorite", sereinSourceIdForScene(scene), { favorite: !scene.favorite }, sereinSourceIdForScene(scene), false, scene.favoriteRevision);
+      updateScene(sceneId, () => ({ favorite: saved.value.favorite, favoriteRevision: saved.revision }));
+      reload();
       setSceneActionMessage("");
     } catch (error) { setSceneActionMessage(error.message); setSceneActionState("error"); }
   };
@@ -759,6 +585,9 @@ export function MemoryPage() {
   };
 
   const exitSelectionMode = () => {
+    selectionRequest.current?.abort();
+    setSelecting(false);
+    sceneVersions.current.clear();
     setSelectionMode(false);
     setSelectedSceneIds(new Set());
     setSelectedEventIds(new Set());
@@ -766,6 +595,7 @@ export function MemoryPage() {
   };
 
   const toggleSceneSelection = (sceneId) => {
+    sceneVersions.current.set(sceneId, sceneRecords.find(scene => scene.id === sceneId).sourceUpdatedAt);
     setSelectedSceneIds((current) => {
       const next = new Set(current);
       if (next.has(sceneId)) next.delete(sceneId);
@@ -774,18 +604,29 @@ export function MemoryPage() {
     });
   };
 
-  const selectAllFilteredScenes = () => {
-    setSelectedSceneIds((current) => {
-      const next = new Set(current);
-      filteredScenes.forEach((scene) => next.add(scene.id));
-      return next;
-    });
-  };
+  async function selectFiltered() {
+    const controller = new AbortController();
+    selectionRequest.current = controller;
+    setSelecting(true);
+    try {
+      const { selection } = await readMemoryPage({ ...cursor, selection: true }, controller.signal);
+      if (controller.signal.aborted) return;
+      const ids = new Set(selection.map(row => row.id));
+      if (memoryType === "scene") {
+        sceneVersions.current = new Map(selection.map(row => [row.id, row.updated_at]));
+        setSelectedSceneIds(ids);
+      } else setSelectedEventIds(ids);
+    } catch (err) {
+      if (!controller.signal.aborted) { setSceneActionState("error"); setSceneActionMessage(err.message); }
+    } finally {
+      if (selectionRequest.current === controller && !controller.signal.aborted) setSelecting(false);
+    }
+  }
 
   const updateSelectedSceneStatus = async (status) => {
     if (!selectedSceneCount) return;
-    const targets = sceneRecords.filter((scene) => selectedSceneIds.has(scene.id));
-    if (targets.some((scene) => !sereinSourceIdForScene(scene) || !scene.sourceUpdatedAt)) {
+    const targets = [...selectedSceneIds];
+    if (targets.some(id => !sceneVersions.current.get(id))) {
       setSceneActionState("error");
       setSceneActionMessage("所选内容里有尚未接入服务端写入的 Scene。");
       return;
@@ -793,13 +634,13 @@ export function MemoryPage() {
     setSceneActionState("saving");
     setSceneActionMessage("");
     try {
-      const responses = await Promise.all(targets.map(async (scene) => {
+      const updateStatus = async id => {
         const response = await fetch("/__serein/memory/set-scene-status", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            sceneId: sereinSourceIdForScene(scene),
-            expectedUpdatedAt: scene.sourceUpdatedAt,
+            sceneId: id,
+            expectedUpdatedAt: sceneVersions.current.get(id),
             status: status === "已沉底" ? "archived" : "active",
             ...(status === "已沉底" ? {} : { restoreSurface: true }),
           }),
@@ -808,19 +649,21 @@ export function MemoryPage() {
         if (!response.ok || !["updated", "unchanged"].includes(payload.status)) {
           throw new Error(payload.message || payload.reason || "Scene 状态修改失败");
         }
-        return [scene.id, payload.updated_at || scene.sourceUpdatedAt];
-      }));
-      const revisions = new Map(responses);
-      setSceneRecords((current) => current.map((scene) => (
-        revisions.has(scene.id)
-          ? { ...scene, status, sourceUpdatedAt: revisions.get(scene.id) }
-          : scene
-      )));
+      };
+      // Only the user-selected IDs are written, even if the filter changes on the server.
+      for (let start = 0; start < targets.length; start += 8) {
+        const updates = await Promise.allSettled(targets.slice(start, start + 8).map(updateStatus));
+        const failed = updates.find(entry => entry.status === "rejected");
+        if (failed) throw failed.reason;
+      }
+      sceneVersions.current.clear();
       setSelectedSceneIds(new Set());
+      reload();
       setSceneActionState("saved");
       setSceneActionMessage(status === "已沉底" ? "已归档" : "已恢复可浮现");
     } catch (error) {
       setSceneActionState("error");
+      reload();
       setSceneActionMessage(error.message || "Scene 状态修改失败");
     }
   };
@@ -828,47 +671,36 @@ export function MemoryPage() {
   const confirmSelectedSceneDeletion = async () => {
     if (!selectedSceneCount) return;
     const deletedIds = new Set(selectedSceneIds);
-    const sourceIds = sceneRecords
-      .filter((scene) => deletedIds.has(scene.id))
-      .map(sereinSourceIdForScene)
-      .filter(Boolean);
-    if (sourceIds.length !== deletedIds.size) {
-      setSceneActionState("error");
-      setSceneActionMessage("所选内容里有尚未接入服务端删除的 Scene。");
-      setDeleteConfirmationOpen(false);
-      return;
-    }
+    const sourceIds = [...deletedIds];
     setSceneActionState("saving");
     try {
-      const response = await fetch("/__serein/memory/delete-scenes", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sceneIds: sourceIds }),
-      });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok || Number(payload.deleted) !== sourceIds.length) {
-        throw new Error(payload.message || payload.error || "Scene 删除未全部完成");
+      // The existing delete endpoint accepts at most 200 IDs per confirmation.
+      for (let start = 0; start < sourceIds.length; start += 200) {
+        const sceneIds = sourceIds.slice(start, start + 200);
+        const response = await fetch("/__serein/memory/delete-scenes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sceneIds }),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || Number(payload.deleted) !== sceneIds.length) {
+          throw new Error(payload.message || payload.error || "Scene 删除未全部完成");
+        }
+        tombstoneMemoryScenes(sceneIds);
+        sceneIds.forEach(id => deletedIds.delete(id));
       }
-      tombstoneMemoryScenes(deletedIds);
-      setSceneRecords((current) => current
-        .filter((scene) => !deletedIds.has(scene.id))
-        .map((scene) => {
-          const relatedScenes = relatedScenesFor(scene)
-            .filter((relatedScene) => !deletedIds.has(relatedScene.id));
-          return {
-            ...scene,
-            relatedScenes,
-            relatedSceneIds: relatedScenes.map((relatedScene) => relatedScene.id),
-            relationCount: relatedScenes.length,
-          };
-        }));
+      sceneVersions.current.clear();
       setSelectedSceneId(null);
       setSelectedSceneIds(new Set());
       setDeleteConfirmationOpen(false);
+      reload();
       setSceneActionState("saved");
       setSceneActionMessage("已删除");
     } catch (error) {
       setSceneActionState("error");
+      setSelectedSceneIds(deletedIds);
+      setDeleteConfirmationOpen(false);
+      reload();
       setSceneActionMessage(error.message || "Scene 删除失败");
     }
   };
@@ -925,6 +757,7 @@ export function MemoryPage() {
         sourceUpdatedAt: payload.updated_at || selectedScene.sourceUpdatedAt,
       }));
       cancelEditingScene();
+      reload();
       setSceneActionState("saved");
       setSceneActionMessage(payload.status === "updated" ? "已写回服务端" : "内容没有变化");
     } catch (error) {
@@ -936,8 +769,9 @@ export function MemoryPage() {
   const deleteAnnotation = async (sceneId, annotationId) => {
     const scene = sceneRecords.find(item => item.id === sceneId);
     const note = scene.annotations.find(item => item.id === annotationId);
-    try { await savePersonal("annotation", annotationId, note, sereinSourceIdForScene(scene), true); }
+    try { await savePersonal("annotation", annotationId, note, sereinSourceIdForScene(scene), true, note.revision); }
     catch (error) { setSceneActionMessage(error.message); setSceneActionState("error"); return; }
+    reload();
     updateScene(sceneId, (scene) => ({
       annotations: scene.annotations.filter((annotation) => annotation.id !== annotationId),
     }));
@@ -949,8 +783,9 @@ export function MemoryPage() {
     const content = annotationDraft.trim();
     const annotationId = `annotation-${createUuid()}`;
     const note = { content, ...defaultAnnotationIdentity, createdAt: new Date().toISOString() };
-    try { await savePersonal("annotation", annotationId, note, sereinSourceIdForScene(selectedScene)); }
+    try { await savePersonal("annotation", annotationId, note, sereinSourceIdForScene(selectedScene), false, 0); }
     catch (error) { setSceneActionMessage(error.message); setSceneActionState("error"); return; }
+    reload();
     updateScene(selectedScene.id, (scene) => ({
       annotations: [
         ...scene.annotations,
@@ -972,74 +807,42 @@ export function MemoryPage() {
   };
 
   const switchMemoryType = (type) => {
-    setMemoryType(type);
+    navigate({ kind: type, view: "all", query: "" });
     window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${type === "preference" ? "#preferences" : "#memory"}`);
-    setView("all");
-    setQuery("");
-    setSelectedSceneId(null);
-    setSelectedFactEventId(null);
     exitSelectionMode();
   };
 
-  const openFactEvent = async (item) => {
+  const openFactEvent = item => {
     setSelectedFactEventId(item.item_id);
-    setFactEventDetails((current) => ({ ...current, [item.item_id]: item }));
-    const queryHint = String(item.title || item.body || "").trim().slice(0, 200);
-    if (!queryHint) return;
-    try {
-      const matches = await requestFactEvents({
-        type: item.item_type,
-        status: "all",
-        query: queryHint,
-        includeSources: true,
-      });
-      const detail = matches.find((candidate) => candidate.item_id === item.item_id);
-      if (detail) setFactEventDetails((current) => ({ ...current, [item.item_id]: detail }));
-    } catch {
-      // Keep the cached summary open if source expansion is temporarily unavailable.
-    }
+    setSceneActionMessage("");
+    setDetail(item);
   };
+
+  useEffect(() => {
+    if (!selectedFactEventId) return;
+    const controller = new AbortController();
+    readMemoryPage({ detailId: selectedFactEventId }, controller.signal).then(({ items }) => {
+      const full = items.find(row => row.item_id === selectedFactEventId);
+      if (!full) throw new Error("Missing source");
+      if (!controller.signal.aborted) setDetail(current =>
+        current?.item_id === selectedFactEventId ? { ...current, ...full } : current);
+    }).catch(() => {
+      if (!controller.signal.aborted) setSceneActionMessage("原文暂时没有读到，请重新打开。");
+    });
+    return () => controller.abort();
+  }, [selectedFactEventId]);
 
   const acceptFactEventRevision = (previousId, revisedItem) => {
-    setFactEvents((current) => {
-      const next = {
-        ...current,
-        [revisedItem.item_type]: current[revisedItem.item_type]
-        .filter((item) => item.item_id !== previousId && item.item_id !== revisedItem.item_id)
-        .concat(revisedItem),
-      };
-      storeFactEventCache(next);
-      return next;
-    });
-    setFactEventDetails((current) => ({ ...current, [revisedItem.item_id]: revisedItem }));
+    setDetail(current => previousId === revisedItem.item_id
+      ? { ...current, ...revisedItem }
+      : { ...revisedItem, favorite: false, favorite_revision: 0 });
     setSelectedFactEventId(revisedItem.item_id);
+    reload();
   };
 
-  const acceptFactEventStatus = (previousId, updatedItem) => {
-    setFactEvents((current) => {
-      const next = {
-        ...current,
-        [updatedItem.item_type]: current[updatedItem.item_type]
-        .filter((item) => item.item_id !== previousId)
-        .concat(updatedItem),
-      };
-      storeFactEventCache(next);
-      return next;
-    });
+  const closeAfterChange = () => {
     setSelectedFactEventId(null);
-  };
-
-  const acceptFactEventDeletion = (deletedIds, itemType) => {
-    const deleted = new Set(deletedIds);
-    setFactEvents((current) => {
-      const next = {
-        ...current,
-        [itemType]: current[itemType].filter((item) => !deleted.has(item.item_id)),
-      };
-      storeFactEventCache(next);
-      return next;
-    });
-    setSelectedFactEventId(null);
+    reload();
   };
 
   const toggleEventSelection = (itemId) => {
@@ -1053,7 +856,7 @@ export function MemoryPage() {
 
   const manageSelectedEvents = async (action) => {
     if (eventBatchRunning.current) return;
-    const ids = activeFactEvents.filter(item => selectedEventIds.has(item.item_id)).map(item => item.item_id);
+    const ids = [...selectedEventIds];
     if (!ids.length) return;
     if (action === "delete" && !window.confirm(
       `永久删除选中的 ${ids.length} 条事件？它们的历史修订和来源副本也会删除，且无法撤销。原始聊天记录仍保留。`,
@@ -1064,16 +867,7 @@ export function MemoryPage() {
       const result = await runEventBatch(ids, action, {
         onProgress: ({ processed, total }) => setEventAction({ busy: true, error: false, message: `正在处理 ${processed} / ${total} 条…` }),
       });
-      setFactEvents(current => {
-        const next = { ...current, event: applyEventBatch(current.event, result.receipts, true) };
-        storeFactEventCache(next);
-        return next;
-      });
-      setFactEventSearch(current => current.type === "event"
-        ? { ...current, items: applyEventBatch(current.items, result.receipts) } : current);
-      setFactEventDetails(current => Object.fromEntries(
-        applyEventBatch(Object.values(current), result.receipts).map(item => [item.item_id, item]),
-      ));
+      reload();
       setSelectedEventIds(new Set(result.failures.map(failure => failure.itemId)));
       const labels = { archive: "归档", restore: "取消归档", mute: "设为不自动浮现", delete: "删除" };
       const succeeded = ids.filter(id => result.completed.has(id)).length;
@@ -1091,14 +885,14 @@ export function MemoryPage() {
   const selectedSceneIsEditing = selectedScene && editingSceneId === selectedScene.id;
   const detailOpen = Boolean(selectedScene || selectedFactEvent);
 
-  if (memoryType === "preference") return <PreferenceNotes
+  if (memoryType === "preference") return <PreferenceNotes position={position}
     names={{ user: identityName("user"), ai: identityName("assistant"), shared: "我们" }}
     onSwitchType={switchMemoryType}
   />;
 
   return (
     <div className="memory-layout">
-      <aside className="memory-filters" aria-label="记忆筛选" inert={eventAction.busy}>
+      <aside className="memory-filters" aria-label="记忆筛选" inert={eventAction.busy || sceneActionState === "saving"}>
         <label className="memory-search">
           <MagnifyingGlass size={18} weight="light" aria-hidden="true" />
           <span className="sr-only">搜索{memoryTypeLabels[memoryType]}</span>
@@ -1141,7 +935,7 @@ export function MemoryPage() {
           >
             <ListBullets size={17} weight="light" aria-hidden="true" />
             <span>全部 Scene</span>
-            <small>{sceneRecords.length}</small>
+            <small>{counts.all ?? 0}</small>
           </button>
           <button
             className={view === "favorite" ? "is-active" : ""}
@@ -1151,7 +945,7 @@ export function MemoryPage() {
           >
             <Heart size={17} weight="light" aria-hidden="true" />
             <span>舍不得丢的</span>
-            <small>{sceneRecords.filter((scene) => scene.favorite).length}</small>
+            <small>{counts.favorite ?? 0}</small>
           </button>
           <button
             className={view === "sunken" ? "is-active" : ""}
@@ -1161,7 +955,7 @@ export function MemoryPage() {
           >
             <Archive size={17} weight="light" aria-hidden="true" />
             <span>已沉底</span>
-            <small>{sceneRecords.filter((scene) => scene.status === "已沉底").length}</small>
+            <small>{counts.sunken ?? 0}</small>
           </button>
           <button
             className={view === "emergent" ? "is-active" : ""}
@@ -1171,7 +965,7 @@ export function MemoryPage() {
           >
             <Sparkle size={17} weight="light" aria-hidden="true" />
             <span>可浮现</span>
-            <small>{sceneRecords.filter((scene) => scene.status === "可浮现").length}</small>
+            <small>{counts.emergent ?? 0}</small>
           </button>
             </>
           ) : (
@@ -1179,17 +973,17 @@ export function MemoryPage() {
               <button className={view === "all" ? "is-active" : ""} type="button" aria-pressed={view === "all"} onClick={() => setView("all")}>
                 <ListBullets size={17} weight="light" aria-hidden="true" />
                 <span>正在使用</span>
-                <small>{(factEvents[memoryType] || []).filter((item) => item.status === "active").length}</small>
+                <small>{counts.all ?? 0}</small>
               </button>
               <button className={view === "archived" ? "is-active" : ""} type="button" aria-pressed={view === "archived"} onClick={() => setView("archived")}>
                 <Archive size={17} weight="light" aria-hidden="true" />
                 <span>已归档</span>
-                <small>{(factEvents[memoryType] || []).filter((item) => item.status === "archived").length}</small>
+                <small>{counts.archived ?? 0}</small>
               </button>
               <button className={view === 'favorite' ? 'is-active' : ''} type="button" aria-pressed={view === 'favorite'} onClick={()=>setView('favorite')}>
                 <Heart size={17} weight="light" aria-hidden="true"/>
                 <span>舍不得丢的</span>
-                <small>{(factEvents[memoryType] || []).filter(item=>favoriteIds.has(item.item_id) && ['active','archived'].includes(item.status)).length}</small>
+                <small>{counts.favorite ?? 0}</small>
               </button>
             </>
           )}
@@ -1198,7 +992,7 @@ export function MemoryPage() {
       </aside>
 
       <div className={`memory-workspace${detailOpen ? " is-detail-open" : ""}`}>
-        <section className="memory-stream" aria-labelledby="memory-title">
+        <section ref={stream} className="memory-stream" aria-labelledby="memory-title">
           <header className="memory-stream__header">
             <div>
               <h1 id="memory-title">记忆</h1>
@@ -1210,7 +1004,7 @@ export function MemoryPage() {
             </div>
             <div className="memory-stream__header-actions">
               <button type="button" disabled={exporting} onClick={exportMemories}>{exporting?"导出中…":"导出 Markdown"}</button>
-              <span aria-live="polite">{memoryType === "scene" ? filteredScenes.length : activeFactEvents.length} 个{memoryTypeLabels[memoryType]}</span>
+              <span aria-live="polite">{result?.count ?? 0} 个{memoryTypeLabels[memoryType]}</span>
               {memoryType !== "fact" && !selectionMode ? (
                 <button type="button" onClick={enterSelectionMode}>
                   <CheckSquare size={15} weight="light" aria-hidden="true" />
@@ -1232,11 +1026,11 @@ export function MemoryPage() {
           ) : null}
 
           {memoryType === "event" && selectionMode ? (
-            <div className="memory-batch-toolbar" aria-label="批量整理事件" aria-busy={eventAction.busy}>
+            <div className="memory-batch-toolbar" inert={selecting} aria-label="批量整理事件" aria-busy={eventAction.busy}>
               <div>
                 <button type="button" onClick={exitSelectionMode} disabled={eventAction.busy}>退出批量</button>
-                <button type="button" onClick={() => setSelectedEventIds(new Set(activeFactEvents.map(item => item.item_id)))}
-                  disabled={eventAction.busy || !activeFactEvents.length || activeFactEvents.every(item => selectedEventIds.has(item.item_id))}>全选当前筛选</button>
+                <button type="button" onClick={selectFiltered}
+                  disabled={eventAction.busy || selecting || !activeFactEvents.length || selectedEventIds.size === result?.count}>全选当前筛选</button>
                 <button type="button" onClick={() => setSelectedEventIds(new Set())} disabled={eventAction.busy || !selectedEventIds.size}>清空</button>
               </div>
               <div>
@@ -1254,13 +1048,13 @@ export function MemoryPage() {
           ) : null}
 
           {memoryType === "scene" && selectionMode ? (
-            <div className="memory-batch-toolbar" aria-label="批量整理 Scene">
+            <div className="memory-batch-toolbar" inert={selecting || sceneActionState === "saving"} aria-label="批量整理 Scene">
               <div>
                 <button type="button" onClick={exitSelectionMode}>退出批量</button>
                 <button
                   type="button"
-                  onClick={selectAllFilteredScenes}
-                  disabled={allFilteredScenesSelected || !filteredScenes.length}
+                  onClick={selectFiltered}
+                  disabled={selecting || !sceneRecords.length || selectedSceneIds.size === result?.count}
                 >
                   全选当前筛选
                 </button>
@@ -1303,9 +1097,14 @@ export function MemoryPage() {
             </div>
           ) : null}
 
-          {memoryType === "scene" ? (filteredScenes.length ? (
+          {pager}
+          {loading ? (
+            <div className="memory-empty" role="status"><CalendarBlank size={24} weight="light" /><h2>正在翻这一页</h2></div>
+          ) : error ? (
+            <div className="memory-empty" role="alert"><p>{error}</p><button type="button" onClick={reload}>重新读取</button></div>
+          ) : memoryType === "scene" ? (sceneRecords.length ? (
             <ol className={`scene-timeline${selectionMode ? " is-batch-mode" : ""}`}>
-              {filteredScenes.map((scene, index) => {
+              {sceneRecords.map((scene, index) => {
                 const isSelected = selectedSceneId === scene.id;
                 const isBatchSelected = selectedSceneIds.has(scene.id);
                 return (
@@ -1329,6 +1128,7 @@ export function MemoryPage() {
                     )}
                     <button
                       className="scene-entry__button"
+                      disabled={selecting || sceneActionState === "saving"}
                       type="button"
                       aria-pressed={selectionMode ? isBatchSelected : isSelected}
                       aria-controls={selectionMode ? undefined : "scene-detail"}
@@ -1377,11 +1177,7 @@ export function MemoryPage() {
                 查看全部 Scene
               </button>
             </div>
-          )) : factEventLoading ? (
-            <div className="memory-empty" role="status"><CalendarBlank size={24} weight="light" /><h2>正在翻这一页</h2></div>
-          ) : factEventDisplayError ? (
-            <div className="memory-empty" role="alert"><h2>暂时没有读到</h2><p>{factEventDisplayError}</p></div>
-          ) : activeFactEvents.length ? (
+          )) : activeFactEvents.length ? (
             <ol className={`scene-timeline fact-event-timeline${selectionMode ? " is-batch-mode" : ""}`}>
               {activeFactEvents.map((item, index) => {
                 const isSelected = selectedFactEventId === item.item_id;
@@ -1394,12 +1190,12 @@ export function MemoryPage() {
                         {isBatchSelected ? <CheckSquare size={17} weight="fill" /> : <Square size={17} weight="light" />}
                       </span>
                     ) : <span className="scene-entry__marker" aria-hidden="true" />}
-                    <button className="scene-entry__button" type="button" disabled={eventAction.busy}
+                    <button className="scene-entry__button" type="button" disabled={selecting || eventAction.busy}
                       aria-pressed={selectionMode ? isBatchSelected : isSelected} aria-controls={selectionMode ? undefined : "scene-detail"}
                       onClick={() => selectionMode ? toggleEventSelection(item.item_id) : openFactEvent(item)}>
                       <time dateTime={`${item.local_date}T${item.local_start_time}`}>{timeLabel}</time>
                       {item.item_type === "event" ? (
-                        <span className="scene-entry__title"><strong>{item.title}</strong>{favoriteIds.has(item.item_id)?<Heart size={15} weight="fill" aria-label="已收藏"/>:null}</span>
+                        <span className="scene-entry__title"><strong>{item.title}</strong>{item.favorite ?<Heart size={15} weight="fill" aria-label="已收藏"/>:null}</span>
                       ) : null}
                       <p className={`scene-entry__excerpt${item.item_type === "fact" ? " is-fact" : ""}`}>{item.body}</p>
                       <span className="scene-entry__meta">
@@ -1423,6 +1219,7 @@ export function MemoryPage() {
               <button type="button" onClick={() => { setQuery(""); setView("all"); }}>查看全部</button>
             </div>
           )}
+          {pager}
         </section>
 
         <button
@@ -1622,13 +1419,14 @@ export function MemoryPage() {
                   {relatedScenesFor(selectedScene).length ? (
                     <div className="scene-related-list">
                       {relatedScenesFor(selectedScene).map((relatedSceneRecord) => {
-                      const relatedScene = sceneRecords.find((scene) => scene.id === relatedSceneRecord.id);
+                      const relatedScene = sceneRecords.find(scene => scene.id === relatedSceneRecord.id)
+                        || { id: relatedSceneRecord.id, title: result.relatedTitles[relatedSceneRecord.id] };
                       return relatedScene ? (
                         <div className="scene-related-edge" key={relatedScene.id}>
                           <button
                             className="scene-related-edge__open"
                             type="button"
-                            onClick={() => setSelectedSceneId(relatedScene.id)}
+                            onClick={() => locateScene(relatedScene.id)}
                           >
                             <span>{relatedScene.title}</span>
                             {relatedSceneRecord.relations?.length ? (
@@ -1666,13 +1464,13 @@ export function MemoryPage() {
             </div>
           ) : selectedFactEvent ? (
             <FactEventDetail
-              onFavoriteChanged={acceptFavorite}
+              onFavoriteChanged={reload}
               key={selectedFactEvent.item_id}
               item={selectedFactEvent}
               onClose={() => setSelectedFactEventId(null)}
               onRevised={acceptFactEventRevision}
-              onStatusChanged={acceptFactEventStatus}
-              onDeleted={acceptFactEventDeletion}
+              onStatusChanged={closeAfterChange}
+              onDeleted={closeAfterChange}
             />
           ) : null}
         </aside>

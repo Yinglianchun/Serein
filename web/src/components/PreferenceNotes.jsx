@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { ArrowClockwise, MagnifyingGlass, PencilSimple, Plus, X } from '@phosphor-icons/react';
-import { loadPreferences, savePreference } from '../storage/preferenceStore.js';
+import { MemoryPager, readMemoryPage } from './MemoryPager.jsx';
+import { savePreference } from '../storage/preferenceStore.js';
 import './preference-notes.css';
 
 const subjects = ['user', 'ai', 'shared'];
@@ -64,10 +65,14 @@ function Editor({ row, names, onSave, onCancel, busy, error }) {
   </form>;
 }
 
-export function PreferenceNotes({ onSwitchType, names = { user: '你', ai: 'AI', shared: '我们' } }) {
-  const [rows, setRows] = useState([]);
-  const [query, setQuery] = useState('');
-  const [subject, setSubject] = useState('');
+export function PreferenceNotes({ position, onSwitchType, names = { user: '你', ai: 'AI', shared: '我们' } }) {
+  const previous = position?.current?.kind === 'preference' ? position.current : null;
+  const [result, setResult] = useState(null);
+  const [page, setPage] = useState(previous?.page || 1);
+  const workspace = useRef(null);
+  const rows = result?.items || [];
+  const [query, setQuery] = useState(previous?.query || '');
+  const [subject, setSubject] = useState(previous?.view === 'all' ? '' : previous?.view || '');
   const [editor, setEditor] = useState(null);
   const [removing, setRemoving] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -83,13 +88,17 @@ export function PreferenceNotes({ onSwitchType, names = { user: '你', ai: 'AI',
     const controller = new AbortController();
     const current = ++sequence.current;
     setLoading(true); setError('');
-    loadPreferences(controller.signal).then(items => {
-      if (current === sequence.current) setRows(items);
+    setResult(null);
+    setRemoving(null);
+    readMemoryPage({ kind: 'preference', view: subject || 'all', query, page }, controller.signal).then(data => {
+      if (current !== sequence.current) return;
+      setResult(data);
+      if (position) position.current = { kind: 'preference', view: subject || 'all', query, page: data.page };
     }).catch(err => {
       if (err.name !== 'AbortError' && current === sequence.current) setError(err.message);
     }).finally(() => { if (current === sequence.current) setLoading(false); });
     return () => { controller.abort(); sequence.current++; };
-  }, [refresh]);
+  }, [refresh, query, subject, page, position]);
 
   function closeEditor() {
     setEditor(null); setError('');
@@ -100,47 +109,49 @@ export function PreferenceNotes({ onSwitchType, names = { user: '你', ai: 'AI',
     setBusy(true); setError(''); setNotice('');
     sequence.current++;
     try {
-      const saved = await savePreference(row, value, deleted);
-      setRows(current => deleted ? current.filter(item => item.key !== saved.key)
-        : [saved, ...current.filter(item => item.key !== saved.key)]);
+      await savePreference(row, value, deleted);
+      if (!deleted) setPage(1);
+      setRefresh(n => n + 1);
       closeEditor(); setRemoving(null);
       setNotice(deleted ? '已删除' : '已保存');
     } catch (err) { setError(err.message); }
     finally { setBusy(false); setLoading(false); }
   }
 
-  const needle = query.trim().toLocaleLowerCase();
-  const visible = rows.filter(row => (!subject || row.value.subject === subject)
-    && (!needle || [row.value.content, row.value.reason, ...row.value.keywords].join('\n').toLocaleLowerCase().includes(needle)));
+  const pager = <MemoryPager result={result} disabled={busy || !!editor || loading} onPage={next => {
+    setPage(next);
+    workspace.current?.scrollTo({ top: 0 });
+  }} />;
 
   return <div className="memory-layout preference-layout">
-    <aside className="memory-filters" aria-label="喜好筛选">
+    <aside className="memory-filters" inert={busy || !!editor} aria-label="喜好筛选">
       <label className="memory-search"><MagnifyingGlass size={18} aria-hidden="true"/>
-        <span className="sr-only">搜索喜好</span><input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索喜好或关键词"/>
-        {query && <button type="button" aria-label="清空搜索" onClick={() => setQuery('')}><X size={14}/></button>}
+        <span className="sr-only">搜索喜好</span><input type="search" value={query} onChange={e => { setPage(1); setQuery(e.target.value); }} placeholder="搜索喜好或关键词"/>
+        {query && <button type="button" aria-label="清空搜索" onClick={() => { setPage(1); setQuery(''); }}><X size={14}/></button>}
       </label>
       <div className="memory-type-switch" aria-label="记忆类型">
         {types.map(([type, label]) => <button key={type} type="button" aria-pressed={type === 'preference'} className={type === 'preference' ? 'is-active' : ''} onClick={() => type !== 'preference' && onSwitchType(type)}>{label}</button>)}
       </div>
       <div className="memory-filter-group preference-subjects"><h2>谁的喜好</h2>
-        {['', ...subjects].map(name => <button type="button" key={name} aria-pressed={subject === name} className={subject === name ? 'is-active' : ''} onClick={() => setSubject(name)}>
-          <span className={`preference-dot preference-dot--${subjects.indexOf(name)}`} aria-hidden="true"/><span>{name ? names[name] : '全部'}</span><small>{rows.filter(row => !name || row.value.subject === name).length}</small>
+        {['', ...subjects].map(name => <button type="button" key={name} aria-pressed={subject === name} className={subject === name ? 'is-active' : ''} onClick={() => { setPage(1); setSubject(name); }}>
+          <span className={`preference-dot preference-dot--${subjects.indexOf(name)}`} aria-hidden="true"/><span>{name ? names[name] : '全部'}</span><small>{result?.counts[name || 'all'] ?? 0}</small>
         </button>)}
       </div>
       <p className="preference-rail-note">记得你喜欢什么，<br/>也留得下后来的改变。</p>
     </aside>
-    <section className="preference-workspace" aria-labelledby="preference-title">
+    <section ref={workspace} className="preference-workspace" aria-labelledby="preference-title">
       <header className="preference-header"><div><p className="preference-eyebrow">a few things we love</p><h1 id="preference-title">喜好</h1><p>喜欢的，不喜欢的，都可以慢慢变。</p></div>
-        <div className="preference-header__actions"><button className="preference-icon" type="button" aria-label="刷新喜好" disabled={busy || loading} onClick={() => setRefresh(n => n + 1)}><ArrowClockwise size={18}/></button>
+        <div className="preference-header__actions"><button className="preference-icon" type="button" aria-label="刷新喜好" disabled={busy || loading || !!editor} onClick={() => setRefresh(n => n + 1)}><ArrowClockwise size={18}/></button>
           <button ref={addButton} className="preference-add" type="button" disabled={busy || !!editor || loading} onClick={() => { editButton.current = null; setError(''); setEditor({ key: 'new' }); }}><Plus size={16}/>记一条</button></div>
       </header>
+      {pager}
       <div className="preference-notes" aria-busy={loading}>
         {editor?.key === 'new' && <Editor key="new" names={names} onSave={save} onCancel={closeEditor} busy={busy} error={error}/>} 
         {error && !editor && <div className="preference-error" role="alert">{error} <button type="button" disabled={busy} onClick={() => setRefresh(n => n + 1)}>重新读取</button></div>}
         {loading && <p className="preference-empty" role="status">正在翻开便签…</p>}
-        {!loading && !error && !rows.length && !editor && <div className="preference-empty"><p>还没有写下的喜好。</p><span>从一句「我喜欢……」开始。</span></div>}
-        {!loading && rows.length > 0 && !visible.length && <p className="preference-empty">这里还没有符合的喜好。</p>}
-        {visible.map(row => editor?.key === row.key ? <Editor key={row.key} row={row} names={names} onSave={save} onCancel={closeEditor} busy={busy} error={error}/>
+        {!loading && !error && !result?.counts.all && !editor && <div className="preference-empty"><p>还没有写下的喜好。</p><span>从一句「我喜欢……」开始。</span></div>}
+        {!loading && result?.counts.all > 0 && !rows.length && <p className="preference-empty">这里还没有符合的喜好。</p>}
+        {rows.map(row => editor?.key === row.key ? <Editor key={row.key} row={row} names={names} onSave={save} onCancel={closeEditor} busy={busy} error={error}/>
           : <article key={row.key} className={`preference-note preference-note--${subjects.indexOf(row.value.subject)}`}>
             <header><span>{names[row.value.subject]}</span><time dateTime={row.updated_at}>{new Date(row.updated_at).toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai', month: 'long', day: 'numeric' })}</time>
               <button type="button" className="preference-icon" aria-label={`修改喜好：${row.value.content}`} disabled={busy || !!editor} onClick={event => { editButton.current = event.currentTarget; setEditor(row); setRemoving(null); setError(''); }}><PencilSimple size={17}/></button></header>
@@ -153,6 +164,7 @@ export function PreferenceNotes({ onSwitchType, names = { user: '你', ai: 'AI',
             </footer>
           </article>)}
       </div>
+      {pager}
       <p role="status" className="preference-notice">{notice}</p>
     </section>
   </div>;

@@ -877,6 +877,24 @@ function sereinMemoryBridge() {
           response.statusCode = 502; response.end(JSON.stringify({ error: "personal_save_unavailable" }));
         }
       });
+      server.middlewares.use("/__serein/live/memory-page", async (request, response) => {
+        response.setHeader("Content-Type", "application/json; charset=utf-8");
+        if (request.method !== "POST") { response.statusCode = 405; response.end(); return; }
+        try {
+          const body = await readJsonBody(request);
+          const upstream = body.detailId
+            ? await callSereinDashboard("/api/fact-events/read-many", {
+                method: "POST", body: { item_ids: [body.detailId], include_sources: true },
+              })
+            : await callSereinDashboard("/api/serein/memory-page", { method: "POST", body });
+          response.statusCode = upstream.status;
+          response.end(JSON.stringify(upstream.payload));
+        } catch {
+          response.statusCode = 502;
+          response.end(JSON.stringify({ error: "memory_page_unavailable" }));
+        }
+      });
+
       server.middlewares.use("/__serein/live/memory-scenes", async (request, response) => {
         response.setHeader("Content-Type", "application/json; charset=utf-8");
         if (request.method !== "POST") {
