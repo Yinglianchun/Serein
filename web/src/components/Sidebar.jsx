@@ -38,13 +38,13 @@ const navItems = [
   { label: "地下室", icon: SlidersHorizontal },
 ];
 
-export function Sidebar({ activeArea, onNavigate, onOpenSettings }) {
+export function Sidebar({ activeArea, onNavigate, onOpenSettings, settingsPreview = false }) {
   return (
-    <aside className="sidebar" aria-label="主要导航">
-      <div className="sidebar__brand" aria-label="Serein">
+    <aside className={settingsPreview ? "sidebar sidebar--settings" : "sidebar"} aria-label="主要导航">
+      {!settingsPreview && <div className="sidebar__brand" aria-label="Serein">
         <img className="sidebar__mark" src={`${import.meta.env.BASE_URL}assets/serein-mark.svg`} width="28" height="28" alt="" />
         <span className="sidebar__name">Serein</span>
-      </div>
+      </div>}
       <nav className="sidebar__nav">
         {navItems.map(({ label, icon: Icon }) => {
           const active = label === activeArea;

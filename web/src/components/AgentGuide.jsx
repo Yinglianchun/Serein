@@ -18,8 +18,8 @@ export function AgentGuide({initial='event',label='如何接入 Agent'}) {
     <dialog ref={dialog} className="agent-guide" aria-labelledby={'agent-guide-'+initial} onClick={event=>{if(event.target===dialog.current){const rect=dialog.current.getBoundingClientRect();if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)dialog.current.close();}}}>
       <header><h3 id={'agent-guide-'+initial}>用自己的 Agent 完成写作</h3><button type="button" aria-label="关闭 Agent 配置说明" onClick={()=>dialog.current.close()}>×</button></header>
       <div className="agent-guide-tabs" role="group" aria-label="Agent 用途">
-        <button type="button" aria-pressed={tab==='event'} onClick={()=>{setTab('event');setStatus('');}}>Event 流水线</button>
-        <button type="button" aria-pressed={tab==='writer'} onClick={()=>{setTab('writer');setStatus('');}}>叙事卷 Writer</button>
+        <button type="button" aria-pressed={tab==='event'} onClick={()=>{setTab('event');setStatus('');}} aria-label="Event 流水线">流水线</button>
+        <button type="button" aria-pressed={tab==='writer'} onClick={()=>{setTab('writer');setStatus('');}} aria-label="叙事卷 Writer">叙事卷</button>
       </div>
       {tab==='event'?<>
         <p>模型留空表示这一步等待你的 Agent。需要完成一次接入配置，之后 Agent 可以领取任务、提交结果并继续下一步。</p>
@@ -42,7 +42,7 @@ export function AgentGuide({initial='event',label='如何接入 Agent'}) {
         <pre>{JSON.stringify(runner,null,2)}</pre>
         <p>Writer 的完整角色规则和输出 schema 位于 <code>web/codex_agents/narrative_writer/</code>，每次请求也会附带。示例中的 runner 路径需要换成你实际配置的 Agent 适配脚本。</p>
       </>}
-      <div className="settings-actions"><button type="button" onClick={download}>下载配置示例</button><button type="button" onClick={()=>dialog.current.close()}>知道了</button></div>
+      <div className="settings-actions"><button type="button" onClick={download} aria-label="下载配置示例">下载</button><button type="button" onClick={()=>dialog.current.close()}>知道了</button></div>
       <p role="status">{status}</p>
     </dialog>
   </>;

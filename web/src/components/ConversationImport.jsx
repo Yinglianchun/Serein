@@ -1,5 +1,6 @@
+import {ArrowClockwise,FileArrowUp} from '@phosphor-icons/react';
 import {useEffect,useRef,useState} from 'react';
-import {importProgressSummary} from '../utils/importProgress.js';
+import {importProgressSummary,pipelineReceipt} from '../utils/importProgress.js';
 
 async function request(path='',body) {
   const response=await fetch('/__serein/imports'+path,{method:body?'POST':'GET',
@@ -9,23 +10,20 @@ async function request(path='',body) {
   return result;
 }
 
-export function ConversationImport({onImported,active=true}) {
+export function ConversationImport({active=true}) {
   const [mode,setMode]=useState('auto'),[tagging,setTagging]=useState(true),[job,setJob]=useState(null);
   const [history,setHistory]=useState([]),[tags,setTags]=useState({}),[status,setStatus]=useState(''),[busy,setBusy]=useState(false);
+  const previewing=useRef(false);
   const [dragging,setDragging]=useState(false);
   const [largeBatch,setLargeBatch]=useState(false);
   const running=['queued','running'].includes(job?.task?.status);
-  const mounted=useRef(true),notified=useRef(new Set()),polling=useRef(false),statusRef=useRef(null);
+  const mounted=useRef(true),polling=useRef(false),statusRef=useRef(null);
   const [tagErrors,setTagErrors]=useState([]);
   useEffect(()=>{setLargeBatch(job?.task?.arguments?.large_batch===true);},[job?.id]);
   async function refresh() {
     const result=await request();if(!mounted.current)return;
     setHistory(result.items);setTags(result.tagging);setTagErrors(result.tagging_errors||[]);
     setJob(current=>result.items.find(item=>item.id===current?.id)||current||result.items.find(item=>['queued','running'].includes(item.task?.status))||result.items[0]||null);
-    for(const item of result.items)if(item.task?.status==='completed'&&item.format!=='operit'&&item.inserted&&!notified.current.has(item.id)){
-      notified.current.add(item.id);onImported?.();
-    }
-    return result;
   }
   useEffect(()=>{
     mounted.current=true;
@@ -41,25 +39,25 @@ export function ConversationImport({onImported,active=true}) {
     return()=>{clearInterval(timer);document.removeEventListener('visibilitychange',visible);};
   },[active]);
   async function preview(file) {
-    if(!file || busy)return;
+    if(!file || busy || previewing.current)return;
     if(/\.db$/i.test(file.name)){
       setStatus(<>.db 数据库文件不能从聊天导入，文件未上传。恢复 Serein 实例请先停服并保留现有数据副本，详见<a className="settings-link" href="https://github.com/Yinglianchun/Serein/blob/main/docs/deployment-guide.md#8-数据在哪里与如何备份" target="_blank" rel="noreferrer">部署文档</a>。</>);
       window.requestAnimationFrame(()=>statusRef.current?.scrollIntoView?.({block:'nearest'}));
       return;
     }
     if(file.size>32_000_000){setStatus('文件超过 32 MB，请按会话拆分后导入。');return;}
-    setBusy(true);setStatus('正在识别文件…');
+    previewing.current=true;setBusy(true);setStatus('正在上传并识别文件…');
     try {
       const result=await request('/preview',{filename:file.name,content:await file.text(),mode,tagging});
-      if(mounted.current){setJob(result);setStatus(result.status==='completed'?'这份文件已处理过，请查看下方导入结果。':'已识别文件。核对预览后点击开始导入。');await refresh();}
-    }catch(error){if(mounted.current)setStatus(error.message);}finally{if(mounted.current)setBusy(false);}
+      if(mounted.current){setJob(result);setStatus(result.status==='completed'?'这份文件已处理过，请查看下方导入结果。':'已识别文件。核对预览后点“导入”。');await refresh();}
+    }catch(error){if(mounted.current)setStatus(error.message);}finally{previewing.current=false;if(mounted.current)setBusy(false);}
   }
   async function run() {
     if(!job || busy || running)return;
     setBusy(true);setStatus('正在提交后台导入任务…');
     try {
       const task=await request('/'+encodeURIComponent(job.id)+'/continue',{large_batch:largeBatch});
-      if(mounted.current){setJob(current=>({...current,task}));setStatus('后台任务已启动，可切换页面；回来会恢复当前进度。');await refresh();}
+      if(mounted.current){setJob(current=>({...current,task}));setStatus('已提交导入任务，可在上方查看进度。');await refresh();}
     }catch(error){if(mounted.current)setStatus(error.message);}
     finally{if(mounted.current)setBusy(false);}
   }
@@ -71,10 +69,13 @@ export function ConversationImport({onImported,active=true}) {
     if(!job || busy || job.format==='operit' || (skip&&!job.event_boundary_active))return;
     setBusy(true);setStatus(skip?'正在保存处理边界…':'正在提交后台摘要任务…');
     try{
-      await request('/'+encodeURIComponent(job.id)+(skip?'/skip-summary':'/summarize'),{});
-      await refresh();
-      setStatus(skip?'已跳过这份导入至最后一句；原文保留，后续新聊天可正常整理。':'已提交后台摘要，从这份导入的开头处理尚未摘要的原文；可离开页面，在配置页查看进度。无需开启自动摘要。');
-      onImported?.();
+      const receipt=await request('/'+encodeURIComponent(job.id)+(skip?'/skip-summary':'/summarize'),{});
+      const message=skip?'已跳过这份文件，原话仍保留。'
+        :receipt.originals===0?'这份文件没有可加入的原话，未提交整理任务。'
+        :(receipt.released?'这份文件已加入整理池。':'这份文件已在整理池中。')+pipelineReceipt(receipt.task);
+      setStatus(message);
+      try{await refresh();}
+      catch(error){setStatus(message+' 导入记录刷新失败：'+error.message);}
     }catch(error){setStatus(error.message);}finally{setBusy(false);}
   }
   async function retryTagging(limit) {
@@ -88,13 +89,18 @@ export function ConversationImport({onImported,active=true}) {
       <p>历史聊天导入后，可立即在后台从头摘要，或暂不处理并跳到末尾；Operit 记忆备份逐条保留为 Scene，正文不改写。</p></div>
     <label className="settings-field"><span>文件类型</span><select disabled={busy} value={mode} onChange={event=>setMode(event.target.value)}>
       <option value="auto">自动识别</option><option value="conversation">聊天记录</option><option value="operit">Operit 记忆库</option></select></label>
-    <label className="settings-toggle"><span><strong>Operit 导入后自动打标</strong>
-      <small>补充主域、实体和召回线索 cues，保留正文与已有 cues。在“配置”页选择“打标”模型后执行，留空则等待配置。</small></span>
+    <label className="settings-toggle"><span><strong>Operit 记忆备份导入后自动打标</strong>
+      <small>仅为 Operit 记忆补充主域、实体和召回线索，不处理聊天原话。保留正文和已有线索，未配置打标模型时等待。</small></span>
       <input type="checkbox" role="switch" checked={tagging} disabled={busy} onChange={event=>setTagging(event.target.checked)}/></label>
-    <label className={'import-upload'+(dragging?' is-dragging':'')} onDragOver={event=>{event.preventDefault();if(!busy)setDragging(true);}}
-      onDragLeave={()=>setDragging(false)} onDrop={event=>{event.preventDefault();setDragging(false);preview(event.dataTransfer.files[0]);}}>
-      <strong>选择文件，或拖到这里</strong><span>Claude、ChatGPT、SillyTavern（酒馆）、DeepSeek / 通用 JSON、JSONL、Markdown、TXT、Operit 备份 · 最大 32 MB</span>
-      <input type="file" aria-label="导入聊天记录或 Operit 记忆库" accept=".json,.jsonl,.md,.txt" disabled={busy}
+    <label className={'import-upload'+(dragging?' is-dragging':'')}
+      onDragOver={event=>{event.preventDefault();if(!busy)setDragging(true);}}
+      onDragLeave={()=>setDragging(false)}
+      onDrop={event=>{event.preventDefault();setDragging(false);preview(event.dataTransfer.files[0]);}}>
+      <FileArrowUp size={32} weight="light" aria-hidden="true"/>
+      <strong>{busy?'处理中…':'点击或拖入文件'}</strong>
+      <span id="conversation-upload-help">JSON、JSONL、Markdown、TXT <span>· 最大 32 MB</span></span>
+      <input type="file" aria-label="选文件，导入聊天记录或 Operit 记忆库" aria-describedby="conversation-upload-help"
+        accept=".json,.jsonl,.md,.txt" disabled={busy}
         onChange={event=>{preview(event.target.files[0]);event.target.value='';}}/>
     </label>
     {history.length>0&&<label className="settings-field"><span>最近的导入</span><select disabled={busy} value={job?.id||''}
@@ -102,9 +108,9 @@ export function ConversationImport({onImported,active=true}) {
       {history.map(item=><option key={item.id} value={item.id}>{item.filename} · {item.processed}/{item.total}</option>)}</select></label>}
     {job&&<div className="import-preview">
       <p><strong>{job.filename}</strong> · {job.format==='operit'?'Operit 记忆库':`${job.sessions} 个对话`} · {job.total} 条</p>
-      {job.format!=='operit'&&<p className="import-help">{job.event_boundary_active
-        ?(job.summary_choice==='skip'?'已暂不处理：这份导入已跳到最后一句，原文仍可搜索、读取和绑定证据。':'历史聊天已保留，尚未摘要。导入完成后请选择处理方式。')
-        :'这份历史聊天已加入 Event 整理池，会和后续新聊天一样按原话归线、切分。'}</p>}
+      {job.format!=='operit'&&job.status==='completed'&&job.inserted>0&&<p className="import-help">{job.event_boundary_active
+        ?(job.summary_choice==='skip'?'已跳过，原话仍可搜索。':'这份文件已归档，尚未加入整理。')+' 点“摘要”只放行这份文件，从头整理。“跳过”保留原话。'
+        :'这份文件已加入整理池，可继续后台摘要。'} 后台也可能处理其他已入队的原话，模型调用可能产生费用。</p>}
       {job.warnings.map((message,index)=><p key={index} className="import-help">{message}</p>)}
       <details><summary>查看内容预览</summary>{job.preview.map((item,index)=><blockquote key={index}>
         <strong>{item.title || (item.role==='user'?'用户':'AI')}</strong><p>{item.text}</p></blockquote>)}</details>
@@ -117,16 +123,16 @@ export function ConversationImport({onImported,active=true}) {
         <small>适合较大的历史文件。每批最多 250 条；关闭时最多 25 条。长内容会自动缩小批次，暂停在当前批次保存后生效。</small></span>
         <input type="checkbox" role="switch" checked={largeBatch} disabled={busy||running} onChange={event=>setLargeBatch(event.target.checked)}/></label>}
       {job.errors.map(error=><p className="import-error" key={error.entry}>第 {error.entry} 条：{error.message}</p>)}
-      <div className="settings-actions">{job.status!=='completed'&&<button type="button" disabled={busy||running} onClick={run}>{job.processed?'继续导入':'开始导入'}</button>}
+      <div className="settings-actions">{job.status!=='completed'&&<button type="button" disabled={busy||running} onClick={run} aria-label={job.processed?'继续导入':'开始导入'}>{job.processed?'继续':'导入'}</button>}
         {running&&<button type="button" onClick={pause}>暂停</button>}
         {job.status==='completed'&&job.format!=='operit'&&job.inserted>0&&
-          <><button type="button" disabled={busy} onClick={()=>includeInEvents()}>{job.event_boundary_active?'立即从头摘要（后台）':'继续后台摘要'}</button>
-          <button type="button" disabled={busy||!job.event_boundary_active||job.summary_choice==='skip'} onClick={()=>includeInEvents(true)}>暂不处理，并推游标到最后一句</button></>}</div>
+          <><button type="button" disabled={busy} onClick={()=>includeInEvents()} aria-label={job.event_boundary_active?'立即从头摘要（后台）':'继续后台摘要'}>{job.event_boundary_active?'摘要':'继续'}</button>
+          <button type="button" disabled={busy||!job.event_boundary_active||job.summary_choice==='skip'} onClick={()=>includeInEvents(true)} aria-label="跳过这份文件，保留原话" title="跳过这份文件，保留原话">跳过</button></>}</div>
     </div>}
     {Object.keys(tags).length>0&&<p className="import-help">记忆打标：等待 {tags.pending||0} · 完成 {tags.done||0} · 失败 {tags.failed||0} · 因编辑跳过 {tags.stale||0}
-      <button className="import-refresh" type="button" disabled={busy} onClick={()=>refresh().catch(error=>setStatus(error.message))}>刷新</button>
-      {tags.failed>0&&<><button className="import-refresh" type="button" disabled={busy} onClick={()=>retryTagging(1)}>先重试 1 条</button>
-        <button className="import-refresh" type="button" disabled={busy} onClick={()=>retryTagging()}>重试全部失败（{tags.failed} 条）</button></>}</p>}
+      <button className="settings-icon" aria-label="刷新打标进度" title="刷新打标进度" type="button" disabled={busy} onClick={()=>refresh().catch(error=>setStatus(error.message))}><ArrowClockwise size={18} aria-hidden="true"/></button>
+      {tags.failed>0&&<>重试 <button className="import-refresh" type="button" disabled={busy} onClick={()=>retryTagging(1)} aria-label="重试一条失败记录" title="重试一条失败记录">一条</button>
+        <button className="import-refresh" type="button" disabled={busy} onClick={()=>retryTagging()} aria-label={`重试全部失败记录（${tags.failed} 条）`}>全部</button></>}</p>}
     {tags.failed>0&&<p className="import-help">失败不会自动重试，原文与成功结果保留。模型可能已生成并计费，只是返回格式未通过校验；请先核对错误，再重试 1 条，确认成功后再处理其余失败项。</p>}
     <p role="status" ref={statusRef}>{status}</p>
     {tagErrors.map(item=><p className="import-error" key={item.document_id}>{item.document_id}：{item.error}</p>)}

@@ -18,8 +18,6 @@ def narrative_authoring(services, options):
 
 
 def background(services, options):
-    import asyncio
-    from dataclasses import replace
     from ..compat.jobs import BackgroundJobs
     selected = options['feature']
     settings = services._settings

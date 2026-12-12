@@ -81,6 +81,22 @@ def test_counts_partial(settings):
     assert report["stage"] == "routing"
 
 
+def test_progress_counts_overlapping_route_histories_once(settings):
+    add_raw(settings, 3)
+    with Store(settings.database) as store:
+        first, second, third = [row[0] for row in store.conn.execute("SELECT id FROM raw_events")]
+        store.conn.execute("INSERT INTO pipeline_routes VALUES (?, '{}')", (first,))
+        store.conn.executemany(
+            "INSERT INTO pipeline_route_provenance VALUES (?, 'batch', '{}')",
+            [(first,), (second,), (third,)],
+        )
+        store.conn.execute("INSERT INTO raw_processing VALUES (?, 'op', 'auto_boundary')", (third,))
+    report = pp.progress_report(settings.database)
+    assert report["archived"] == 3
+    assert report["routed"] == report["admitted"] == 2
+    assert report["processed"] == 0
+
+
 def test_record_sample_appends(settings):
     add_raw(settings, 10)
     pp.record_sample(settings.database, "processed")

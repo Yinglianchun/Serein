@@ -80,7 +80,7 @@ async function withModelSettings(run,initial={}) {
     const path=join(directory,'bundle.mjs');await writeFile(path,output.outputFiles[0].text);
     app=await import(pathToFileURL(path));
     await app.act(async()=>{root=app.mount();});
-    const button=text=>[...document.querySelectorAll('button')].find(node=>node.textContent===text);
+    const button=text=>[...document.querySelectorAll('button')].find(node=>(node.getAttribute("aria-label")||node.textContent)===text);
     const field=text=>[...document.querySelectorAll('label')].find(node=>node.textContent.startsWith(text)).querySelector('input,select');
     const type=async(label,value)=>app.act(async()=>{
       const input=field(label);Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,value);
@@ -103,6 +103,11 @@ async function withModelSettings(run,initial={}) {
 test('catalog saves tolerate incompatible pipeline fields and preserve pending configuration edits',async()=>{
   await withModelSettings(async({app,state,saves,field,type,click,clipboard,keyActions,rejectNextSave})=>{
     assert.deepEqual(keyActions,[]);
+    for(const label of ['复制 OpenAI 地址','复制 Anthropic 地址','复制 Gateway Key']){
+      const control=document.querySelector(`button[aria-label="${label}"]`);
+      assert(control.querySelector('svg') && !control.textContent.trim());
+      assert.equal(control.title,label);
+    }
     await click('复制 OpenAI 地址');
     await click('复制 Anthropic 地址');
     await click('复制 Gateway Key');

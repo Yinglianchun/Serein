@@ -1,3 +1,4 @@
+import {DownloadSimple} from '@phosphor-icons/react';
 import {useEffect,useRef,useState} from 'react';
 import {formatSourceTime} from '../utils/sourceTime.js';
 
@@ -118,9 +119,9 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
     {attempts.length>0&&<details><summary>模型返回与纠错记录</summary>
       {attemptBatch&&<p>本批 {attemptBatch.originals} 条原话，共 {attemptBatch.original_chars.toLocaleString()} 字符
         {longest&&<>{` · 最长一条 ${longest.chars.toLocaleString()} 字符 `}<button type="button" className="settings-link"
-          disabled={loadingId===attemptBatch.id} onClick={()=>read(attemptBatch.id,longest.id)}>查看最长原话</button></>}</p>}
+          disabled={loadingId===attemptBatch.id} onClick={()=>read(attemptBatch.id,longest.id)} aria-label="查看最长原话" title="查看最长原话">查看</button></>}</p>}
       {attempts.map(attempt=><p key={attempt.id}><AttemptSummary attempt={attempt}/>{' '}
-        <button type="button" onClick={()=>downloadAttempt(attempt.id)}>下载返回</button></p>)}
+        <button type="button" onClick={()=>downloadAttempt(attempt.id)} className="settings-icon" aria-label="下载返回" title="下载返回"><DownloadSimple size={20} aria-hidden="true"/></button></p>)}
     </details>}
     {!open.length&&<p>暂无待处理材料。</p>}
     {open.length>0&&<p className="pending-materials__notice">有 {open.length} 批材料待处理。下方字符数是原话长度；“本次提示词”还包含规则和候选内容。</p>}
@@ -137,31 +138,31 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
           首条 raw:{item.locator.first_raw_id} · 末条 raw:{item.locator.last_raw_id}</p>
         {item.locator.preview&&<blockquote className="pending-material__excerpt">{item.locator.preview}</blockquote>}
         {item.locator.longest_message&&<p className="pending-material__meta">最长原话：{roleNames[item.locator.longest_message.role]||item.locator.longest_message.role} · raw:{item.locator.longest_message.id} · {item.locator.longest_message.chars.toLocaleString()} 字符{' '}
-          <button type="button" className="settings-link" disabled={loadingId===item.id} onClick={()=>read(item.id,item.locator.longest_message.id)}>定位这条原话</button></p>}
+          <button type="button" className="settings-link" disabled={loadingId===item.id} onClick={()=>read(item.id,item.locator.longest_message.id)} aria-label="定位这条原话" title="定位这条原话">定位</button></p>}
       </>}
       {item.reason!==item.last_attempt?.error&&<p className="pending-material__reason">{displayPipelineReason(item.reason)}</p>}
       {item.last_attempt&&<p>最后步骤：<AttemptSummary attempt={item.last_attempt}/></p>}
       <p className="pending-material__reason" role="status">{waitMessage||(item.resume_requires_replan?'本批原话全部暂缓。可以等待后续材料，也可以重新切分。':'可以继续整理这批材料。')}</p>
-      <div className="settings-actions"><button type="button" disabled={loadingId===item.id} onClick={()=>read(item.id)}>{loadingId===item.id?'正在读取原话…':'查看原话与最后输出'}</button>
-        {!item.resume_requires_replan&&<button type="button" disabled={recoveryDisabled} onClick={()=>resume(item.id)}>{item.last_attempt?.error?'从失败步骤继续':'继续整理这批材料'}</button>}
-        <button type="button" disabled={recoveryDisabled} onClick={()=>resume(item.id,true)}>{item.kind==='unrouted'?'重新归线':'重新切分，保留归线'}</button>
-        <button type="button" disabled={recoveryDisabled} onClick={()=>previewRecovery(item)}>按更小材料重新整理</button>
-        {item.can_skip&&<button type="button" disabled={recoveryDisabled} onClick={()=>previewRecovery(item,'skip')}>跳过本批，保留原话</button>}
+      <div className="settings-actions"><button type="button" disabled={loadingId===item.id} onClick={()=>read(item.id)} aria-label={loadingId===item.id?'正在读取原话…':'查看原话与最后输出'}>{loadingId===item.id?'读取中':'查看'}</button>
+        {!item.resume_requires_replan&&<button type="button" disabled={recoveryDisabled} onClick={()=>resume(item.id)} aria-label={item.last_attempt?.error?'从失败步骤继续':'继续整理这批材料'}>继续</button>}
+        <button type="button" disabled={recoveryDisabled} onClick={()=>resume(item.id,true)} aria-label={item.kind==='unrouted'?'重新归线':'重新切分，保留归线'}>{item.kind==='unrouted'?'重归线':'重切分'}</button>
+        <button type="button" disabled={recoveryDisabled} onClick={()=>previewRecovery(item)} aria-label="按更小材料重新整理" title="按更小材料重新整理">拆分</button>
+        {item.can_skip&&<button type="button" disabled={recoveryDisabled} onClick={()=>previewRecovery(item,'skip')} aria-label="跳过本批，保留原话" title="跳过本批，保留原话">跳过</button>}
       </div>
-      <p className="pending-material__meta">继续会保留成功步骤；重新整理会生成新方案，可能再次调用模型。旧计划与输出可在记录中查看。</p>
+      <p className="pending-material__meta">“查看”可读原话与最后输出。“继续”保留成功步骤。重新归线或切分会生成新方案，重新调用模型可能产生费用。</p>
       {preview?.pending_id===item.id&&<div className="pending-recovery" role="region" aria-label={preview.action==='skip'?'确认跳过这批材料':'拆分预览'}>
         {preview.action==='skip'?<><h5>仅跳过这批材料的 Event 整理？</h5><p>共 {preview.originals} 条原话、{preview.original_chars?.toLocaleString()} 字符，将标记为手动跳过。原话和已有 Event 保留；这批原话不会再自动生成 Event。</p></>:<>
           <label className="settings-field"><span>每批原话字符上限</span><input type="number" min="2000" max="100000" value={limit} onChange={event=>setLimit(event.target.value)}/></label>
-          <button type="button" disabled={recoveryDisabled} onClick={()=>previewRecovery(item)}>更新拆分预览</button><p>保留完整问答，拆成 {preview.batches} 批；其中 {preview.oversized_batches} 批仍超出目标。</p>
+          <button type="button" disabled={recoveryDisabled} onClick={()=>previewRecovery(item)} aria-label="更新拆分预览" title="更新拆分预览">预览</button><p>保留完整问答，拆成 {preview.batches} 批；其中 {preview.oversized_batches} 批仍超出目标。</p>
           {preview.batch_chars&&<p>各批原话字符数：{preview.batch_chars.map(value=>value.toLocaleString()).join('、')}。</p>}
           {!preview.can_rebatch&&<p>这批材料无法按当前目标拆成更多完整问答；可调整目标，或重新归线后继续。</p>}
         </>}
-        <div className="settings-actions"><button type="button" disabled={recoveryDisabled||(preview.action!=='skip'&&(!preview.can_rebatch||Number(limit)!==preview.max_input_chars))} onClick={recover}>{preview.action==='skip'?'确认仅跳过本批':'确认拆小并整理'}</button><button type="button" disabled={busy} onClick={()=>setPreview(null)}>取消</button></div>
+        <div className="settings-actions"><button type="button" disabled={recoveryDisabled||(preview.action!=='skip'&&(!preview.can_rebatch||Number(limit)!==preview.max_input_chars))} onClick={recover} aria-label={preview.action==='skip'?'确认仅跳过本批':'确认拆小并整理'}>{preview.action==='skip'?'跳过':'拆分'}</button><button type="button" disabled={busy} onClick={()=>setPreview(null)}>取消</button></div>
       </div>}
     </article>})}
-    {finished.length>0&&<details><summary>已处理记录（{finished.length}）</summary>{finished.map(item=><p key={item.id}>待办 {item.id} · {item.status==='resolved_routing'?'已恢复归线':item.status==='resolved_skipped'?'已手动跳过，原话保留':item.resolved_event_ids.length?'已保存／承接为 '+item.resolved_event_ids.join('、'):'已处理'} <button type="button" onClick={()=>read(item.id)}>查看记录</button></p>)}</details>}
+    {finished.length>0&&<details><summary>已处理记录（{finished.length}）</summary>{finished.map(item=><p key={item.id}>待办 {item.id} · {item.status==='resolved_routing'?'已恢复归线':item.status==='resolved_skipped'?'已手动跳过，原话保留':item.resolved_event_ids.length?'已保存／承接为 '+item.resolved_event_ids.join('、'):'已处理'} <button type="button" onClick={()=>read(item.id)} aria-label="查看记录" title="查看记录">查看</button></p>)}</details>}
     {detail&&<section className="pending-material-detail" ref={material} tabIndex={-1} aria-label={`待办 ${detail.id} 的原话与最后输出`}>
-      <header><h4>待办 {detail.id} 的原话与最后输出</h4><button type="button" onClick={()=>{readSequence.current++;setDetail(null);}}>收起材料</button></header>
+      <header><h4>待办 {detail.id} 的原话与最后输出</h4><button type="button" onClick={()=>{readSequence.current++;setDetail(null);}} aria-label="收起材料" title="收起材料">收起</button></header>
       <p>{displayPipelineReason(detail.reason)}</p>
       <h5>这一批原话</h5>
       <p className="pending-material__meta">按原话顺序展示，长消息可展开全文。{detail.originals??detail.messages.length} 条 · {detail.original_chars?.toLocaleString()??'—'} 字符。</p>

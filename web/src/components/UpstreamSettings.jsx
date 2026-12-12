@@ -1,3 +1,4 @@
+import {Plus} from '@phosphor-icons/react';
 import {ModelDiscovery} from "./ModelDiscovery.jsx";
 import {useState} from "react";
 import {createUuid} from "../utils/createUuid.js";
@@ -83,16 +84,16 @@ export function UpstreamSettings({upstreams,modelIds=[],assignments={},onChange,
           <label className="settings-field"><span>Embedding 查询指令</span><input value={model.query_instruction || ""} onChange={event=>editModel(upstream,index,{query_instruction:event.target.value})} /></label>
           <label className="settings-field"><span>Embedding 文档指令</span><input value={model.document_instruction || ""} onChange={event=>editModel(upstream,index,{document_instruction:event.target.value})} /></label>
         </details>
-        <button type="button" onClick={()=>edit(upstream.id,{models:upstream.models.filter((_,i)=>i!==index)})}>移除此模型</button>
+        <button type="button" onClick={()=>edit(upstream.id,{models:upstream.models.filter((_,i)=>i!==index)})} aria-label="移除此模型" title="移除此模型">移除</button>
       </div>)}</div>
-      <div className="settings-actions"><button type="button" onClick={()=>edit(upstream.id,{models:[...upstream.models,{id:"",upstream_model:""}]})}>添加模型</button>
-        <button type="button" onClick={()=>onChange(upstreams.filter(item=>item.id!==upstream.id))}>移除上游</button></div>
+      <div className="settings-actions"><button type="button" onClick={()=>edit(upstream.id,{models:[...upstream.models,{id:"",upstream_model:""}]})} aria-label="添加模型" title="添加模型"><Plus size={16} aria-hidden="true"/> 模型</button>
+        <span>上游 · <button type="button" onClick={()=>onChange(upstreams.filter(item=>item.id!==upstream.id))} aria-label="移除上游" title="移除上游">移除</button></span></div>
     </details>)}</div>
-    <div className="settings-actions"><button type="button" onClick={()=>onChange([...upstreams,{id:createUuid(),name:"",base_url:"",protocol:"openai",models:[{id:"",upstream_model:""}]}])}>添加上游</button></div>
+    <div className="settings-actions"><button className="upstream-action" type="button" aria-label="添加上游" onClick={()=>onChange([...upstreams,{id:createUuid(),name:"",base_url:"",protocol:"openai",models:[{id:"",upstream_model:""}]}])}><Plus size={16} aria-hidden="true"/> 添加上游</button></div>
     <details className="upstream-template"><summary>从配置模板导入</summary>
       <p className="model-connection-help">粘贴 gateway.upstreams 模板，导入会替换已保存的上游列表。只想新增上游时，请使用上方“添加上游”并保存。可以用 api_key_env 指定服务端环境变量。</p>
       <label className="settings-field"><span>上游 YAML / JSON 配置</span><textarea rows={12} value={template} onChange={event=>setTemplate(event.target.value)} spellCheck={false} /></label>
-      <button type="button" disabled={busy || !template.trim()} onClick={importTemplate}>导入并保存上游</button>
+      <button type="button" disabled={busy || !template.trim()} onClick={importTemplate} aria-label="导入并保存上游" title="导入并保存上游">导入</button>
     </details>
   </>;
 }

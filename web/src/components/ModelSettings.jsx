@@ -1,3 +1,4 @@
+import { Copy } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { instanceSettings } from "../storage/instanceStore.js";
 import {UpstreamSettings} from "./UpstreamSettings.jsx";
@@ -24,10 +25,14 @@ const taskLinks = {
   reranker:{href:"https://cloud.siliconflow.cn/i/NCXr2PLP",label:"硅基流动（邀请链接）"},
 };
 
+function CopyButton({label,disabled,onClick}) {
+  return <button type="button" className="gateway-copy" aria-label={label} title={label}
+    disabled={disabled} onClick={onClick}><Copy size={20} aria-hidden="true" /></button>;
+}
+
 function GatewayConnection() {
   const origin = window.location.origin;
-  const baseUrl = `${origin}/v1`;
-  const anthropicUrl = `${origin}/anthropic`;
+  const endpoints = [["OpenAI", "/v1"], ["Anthropic", "/anthropic"]];
   const [status, setStatus] = useState("");
   const [working, setWorking] = useState(false);
 
@@ -90,20 +95,22 @@ function GatewayConnection() {
 
   return <section className="settings-group" aria-label="聊天客户端接入">
     <div className="settings-group__heading"><h3>聊天客户端接入</h3></div>
-    <div className="settings-field"><span>OpenAI Base URL</span><code>{baseUrl}</code>
-      <button type="button" disabled={working} onClick={()=>copy("OpenAI Base URL", async()=>baseUrl)}>复制 OpenAI 地址</button>
-    </div>
-    <div className="settings-field"><span>Anthropic Base URL</span><code>{anthropicUrl}</code>
-      <button type="button" disabled={working} onClick={()=>copy("Anthropic Base URL", async()=>anthropicUrl)}>复制 Anthropic 地址</button>
-    </div>
-    <div className="settings-field"><span>Gateway Key</span><span aria-label="密钥已隐藏">••••••••••••</span>
-      <div className="settings-actions">
-        <button type="button" disabled={working} onClick={()=>copy("Gateway Key", async()=>{
+    {endpoints.map(([name,path])=><div className="settings-field gateway-address" key={name}>
+      <span>{name} Base URL</span>
+      <div className="gateway-value">
+        <code>{origin}<wbr/>{path}</code>
+        <CopyButton label={`复制 ${name} 地址`} disabled={working} onClick={()=>copy(name+" Base URL", async()=>origin+path)}/>
+      </div>
+    </div>)}
+    <div className="settings-field gateway-address"><span>Gateway Key</span>
+      <div className="gateway-value">
+        <code aria-label="密钥已隐藏">••••••••••••</code>
+        <CopyButton label="复制 Gateway Key" disabled={working} onClick={()=>copy("Gateway Key", async()=>{
           const {key} = await requestKey("copy");
           if (typeof key !== "string" || !key) throw new Error("未取得 Gateway Key。");
           return key;
-        })}>复制 Gateway Key</button>
-        <button type="button" disabled={working} onClick={rotate}>更换 Gateway Key</button>
+        })}/>
+        <button type="button" className="settings-link" aria-label="更换 Gateway Key" disabled={working} onClick={rotate}>更换</button>
       </div>
     </div>
     {status && <p role="status">{status}</p>}
@@ -327,8 +334,8 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       <div className="settings-group__heading"><h3>上游与模型</h3></div>
       <p className="model-connection-help">按上游管理模型，密钥只保存在服务端。模型列表与各功能的模型选择会一起保存，自动摘要的其他设置单独保存。</p>
       <UpstreamSettings modelIds={availableModels.map(m=>m.id)} assignments={config.assignments} upstreams={config.upstreams || []} onChange={changeUpstreams} onImported={value=>{rememberCatalog(value);setConfig(value);setPipelineDraft({});}} busy={busy} setBusy={setBusy} setStatus={setStatus} />
-          <button type="button" className="settings-link" onClick={onOpenAssignments}>选择各功能使用的模型</button>
-          <div className="settings-actions"><button disabled={busy} type="submit">{busy?"处理中…":"保存上游与模型"}</button></div>
+          各功能使用的模型 · <button type="button" className="settings-link" aria-label="分配各功能使用的模型" onClick={onOpenAssignments}>分配</button>
+          <div className="settings-actions"><button className="upstream-action" disabled={busy} type="submit" aria-label="保存上游与模型">{busy?"保存中":"保存"}</button></div>
         </form>}
         <p role="status">{status}</p>
       </section>
@@ -451,13 +458,18 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       </section>
     </div>
     <div role="tabpanel" id="settings-content-summary" aria-labelledby="settings-tab-summary" aria-hidden={page!=="summary"} inert={page!=="summary"}>
-      <section className="settings-group" aria-label="自动摘要管理"><div className="settings-group__heading"><h3>自动摘要管理</h3><p>开关、模型、输入范围与执行方式在这里统一保存；模型列表与其他功能的模型选择也会一起保存。</p></div>
+      <section className="settings-group" aria-label="自动摘要管理"><div className="settings-group__heading"><div className="summary-title"><h3>自动摘要管理</h3><button type="button" className="settings-link" onClick={onOpenEventGuide} aria-label="费用与模型调用说明">费用</button></div><p>开关、模型、输入范围与执行方式在这里统一保存；模型列表与其他功能的模型选择也会一起保存。</p></div>
       {pendingCount>0&&<div className="pending-materials__notice" role="status">有 {pendingCount} 批材料待处理，原话与错误记录已保留。{' '}
-        <button type="button" className="settings-link" onClick={()=>{const target=document.getElementById('summary-pending-materials');const panel=document.getElementById('settings-content-summary');if(target&&panel)panel.scrollTop+=target.getBoundingClientRect().top-panel.getBoundingClientRect().top-16;target?.focus({preventScroll:true});}}>定位并处理卡住的材料</button></div>}
-      <button type="button" className="settings-link" onClick={onOpenEventGuide}>了解模型调用与费用</button>
+        <button type="button" className="settings-link" onClick={()=>{const target=document.getElementById('summary-pending-materials');const panel=document.getElementById('settings-content-summary');if(target&&panel)panel.scrollTop+=target.getBoundingClientRect().top-panel.getBoundingClientRect().top-16;target?.focus({preventScroll:true});}} aria-label="定位待处理材料">定位</button></div>}
       <p className="model-connection-help">Event Writer 要核对原话、人物、因果和修订，再写出自然正文；建议为“原话 · Event 写作”选择理解和写作能力较强的模型。</p>
+      <div className="summary-boundary">
+        {pendingWork?.auto_boundary_originals>0&&<strong>{pendingWork.auto_boundary_originals.toLocaleString()} 条旧原话未加入整理</strong>}
+        <div className="summary-route">查看进度与恢复旧原话
+          <button type="button" className="settings-link" onClick={onOpenPipeline} aria-label="去导入页，查看整理进度与恢复旧原话">去导入</button>
+        </div>
+      </div>
       {config&&<form onSubmit={saveSummary}><fieldset className="model-settings-fields" disabled={busy}>
-      <label className="settings-toggle"><span><strong>自动摘要</strong><small>自动把新聊天整理为 Event。每次从关闭改为开启时，从保存后的新原话开始，不补跑此前积压。</small></span><input type="checkbox" role="switch" checked={config.pipeline.auto_enabled!==false} onChange={event=>pipelineOption('auto_enabled',event.target.checked)}/></label>
+      <label className="settings-toggle"><span><strong>自动摘要</strong><small>开启并保存后，只自动整理新原话。重新开启不会补做旧原话。</small></span><input type="checkbox" role="switch" checked={config.pipeline.auto_enabled!==false} onChange={event=>pipelineOption('auto_enabled',event.target.checked)}/></label>
       <label className="settings-field"><span>自动 Event 执行方式</span><select value={config.pipeline.execution_mode||'legacy'} onChange={event=>pipelineOption('execution_mode',event.target.value)}>
         {(!config.pipeline.execution_mode||config.pipeline.execution_mode==='legacy')&&<option value="legacy">沿用旧配置（各阶段分别执行）</option>}<option value="api">API</option><option value="agent">Agent</option></select></label>
       <p className="model-connection-help">API 模式选好归线、切分和 Event 写作三个阶段模型即可，无需配置 Agent。“API Writer”只控制叙事卷写作。</p>
@@ -512,10 +524,9 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       <p className="model-connection-help">图片逐张转录后交给切分和 Writer；异步转录失败或图片模型留空时，流水线尝试用归线模型转录；无法读取图片则只保留发送图片的数量。图片转录 API 需支持图片和 JSON；Writer 只读文字与转录，不需要视觉能力。</p>
       <p className="model-connection-help">Agent 模式下，阶段模型选择作为执行提示，执行器需按提示使用相应模型。</p>
       <label className="settings-toggle"><span><strong>自动摘要 Agent 工具</strong><small>允许外部 Agent 领取任务、提交结果和重建计划；与自动摘要开关独立。</small></span><input type="checkbox" role="switch" checked={agentDraft??!!config.features.pipeline_agent} onChange={event=>setAgentDraft(event.target.checked)}/></label>
-          <AgentGuide label="配置 Agent 整理 Event" />
+          <AgentGuide label="指南" />
       </details>
-      <p><button type="button" className="settings-link" onClick={onOpenPipeline}>查看整理进度与导入原话</button></p>
-      <div className="settings-actions"><button disabled={busy} type="submit">{busy?'处理中…':'保存自动摘要设置'}</button></div>
+      <div className="settings-actions"><button disabled={busy} type="submit" aria-label="保存自动摘要设置">{busy?"保存中":"保存"}</button></div>
       </fieldset></form>}<p role="status">{status}</p></section>
       {page==='summary'&&<PendingMaterials id="summary-pending-materials" onStatus={setPendingWork}/>}
     </div>

@@ -38,7 +38,7 @@ try{
  assert.match(document.body.textContent,/当日尚未全部结算/);assert.equal(mutations.length,0);
  assert.match(document.body.textContent,/route:repair/);
  assert.equal(progressRequests,0,'progress is fetched only on request');
- const progressButton=[...document.querySelectorAll('button')].find(b=>b.textContent==='查看 Event 整理进度与预计时间');
+ const progressButton=[...document.querySelectorAll('button')].find(b=>b.getAttribute('aria-label')==='查看 Event 整理进度与预计时间');
  await act(async()=>{progressButton.click();await wait();});
  assert.equal(progressRequests,1);assert.match(document.body.textContent,/已完成整理/);
  assert.doesNotMatch(document.body.textContent,/预计还需约 已完成/);
@@ -49,7 +49,7 @@ try{
  await act(async()=>{progressButton.click();await wait();});
  assert.match(document.body.textContent,/结算阶段预计还需约 3 分 0 秒.*不含后续阶段/);
  const buttons=[...document.querySelectorAll('button')];
- await act(async()=>{buttons.find(b=>b.textContent==='查看重建确认').click();await wait();});
+ await act(async()=>{buttons.find(b=>b.getAttribute('aria-label')==='查看重建确认').click();await wait();});
  assert.equal(document.querySelector('dialog[open] code').textContent,'route:repair');
  assert.equal(mutations.length,0,'opening confirmation never rebuilds');
  await act(async()=>{[...document.querySelectorAll('dialog[open] button')].find(b=>b.textContent.startsWith('确认')).click();await wait();});

@@ -88,32 +88,23 @@ def counts(store):
         return empty
     archived = store.conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0]
     scope = _admission_scope_clause(store.conn)
-    admitted = store.conn.execute(
-        "SELECT COUNT(*) FROM raw_events r WHERE 1=1" + scope
-    ).fetchone()[0]
-    # Routed = admitted raw events with a durable route.
-    routed = 0
-    if _table_exists(store.conn, "pipeline_route_provenance"):
-        routed = store.conn.execute(
-            "SELECT COUNT(DISTINCT r.id) FROM raw_events r WHERE 1=1"
-            + scope + " AND (r.id IN (SELECT raw_id FROM pipeline_routes) "
-            "OR r.id IN (SELECT raw_id FROM pipeline_route_provenance))"
-        ).fetchone()[0]
-    elif _table_exists(store.conn, "pipeline_routes"):
-        routed = store.conn.execute(
-            "SELECT COUNT(DISTINCT r.id) FROM raw_events r WHERE 1=1"
-            + scope + " AND r.id IN (SELECT raw_id FROM pipeline_routes)"
-        ).fetchone()[0]
-    # Processed = admitted raw events recorded by Curator/Writer settlement
-    # (settled or skipped). Deferred events are intentionally absent.
-    processed = 0
-    if _table_exists(store.conn, "raw_processing"):
-        processed = store.conn.execute(
-            "SELECT COUNT(DISTINCT r.id) FROM raw_events r WHERE 1=1"
-            + scope + " AND r.id IN (SELECT raw_id FROM raw_processing)"
-        ).fetchone()[0]
-    routed = min(routed, admitted)
-    processed = min(processed, admitted)
+    # Each raw event has a unique primary key. Membership tests keep it a
+    # single row even when it appears in both route histories. Evaluate the
+    # admission checks once for all three counters, including on older stores.
+    routes = []
+    for table in ("pipeline_routes", "pipeline_route_provenance"):
+        if _table_exists(store.conn, table):
+            routes.append(f"r.id IN (SELECT raw_id FROM {table})")
+    routed_when = " OR ".join(routes) or "0"
+    processed_when = (
+        "r.id IN (SELECT raw_id FROM raw_processing)"
+        if _table_exists(store.conn, "raw_processing") else "0"
+    )
+    admitted, routed, processed = store.conn.execute(
+        f"SELECT COUNT(*), COUNT(CASE WHEN {routed_when} THEN 1 END), "
+        f"COUNT(CASE WHEN {processed_when} THEN 1 END) "
+        "FROM raw_events r WHERE 1=1" + scope
+    ).fetchone()
     return {
         "archived": archived,
         "admitted": admitted,

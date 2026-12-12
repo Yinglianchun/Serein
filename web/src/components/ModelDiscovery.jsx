@@ -20,15 +20,15 @@ export function ModelDiscovery({upstream,onAdd}) {
   const chosen=selected.filter(name=>!existing.has(name));
   const full=upstream.models.length+chosen.length>500;
   return <section className="model-discovery" aria-label="拉取上游模型">
-    <div className="settings-actions"><button type="button" disabled={busy||!upstream.base_url.trim()} onClick={fetchModels}>{busy?'正在拉取…':'拉取模型'}</button></div>
-    <p className="model-connection-help" role="status">{message||'使用上面填写的地址和密钥拉取；密钥留空时沿用该上游已保存的密钥。拉取不会保存密钥，更换后还需点击“保存上游与模型”。'}</p>
+    <div className="settings-actions"><button type="button" disabled={busy||!upstream.base_url.trim()} onClick={fetchModels} aria-label="拉取模型">{busy?'拉取中':'拉取'}</button></div>
+    <p className="model-connection-help" role="status">{message||'使用上面填写的地址和密钥拉取模型；密钥留空时沿用该上游已保存的密钥。拉取不会保存密钥，更换后还需在模型页点“保存”。'}</p>
     {models?.length>0&&<>
       <label className="settings-field"><span>搜索模型</span><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="输入模型名筛选"/></label>
       <div className="model-discovery-list">{models.filter(name=>name.toLowerCase().includes(query.toLowerCase())).map(name=><label key={name}>
         <input type="checkbox" checked={existing.has(name)||selected.includes(name)} disabled={existing.has(name)} onChange={e=>setSelected(items=>e.target.checked?[...items,name]:items.filter(x=>x!==name))}/>
         <span>{name}</span>{existing.has(name)&&<small>已添加</small>}
       </label>)}</div>
-      <div className="settings-actions"><button type="button" disabled={!chosen.length||full} onClick={()=>{onAdd(chosen);setSelected([]);setMessage('已添加到当前草稿，保存模型设置后生效。');}}>添加所选{chosen.length?`（${chosen.length}）`:''}</button></div>
+      <div className="settings-actions"><button type="button" disabled={!chosen.length||full} onClick={()=>{onAdd(chosen);setSelected([]);setMessage('已添加到当前草稿，保存模型设置后生效。');}} aria-label="添加所选模型">添加</button><span className="model-connection-help" role="status">已选 {chosen.length} 个模型</span></div>
       {full&&<p className="model-connection-help">每个上游最多保存 500 个模型，请减少选择。</p>}
     </>}
   </section>;

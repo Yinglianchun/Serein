@@ -9,3 +9,10 @@ export function importProgressSummary(task) {
   const duration = seconds < 60 ? '不足 1 分钟' : minutes < 60 ? `${minutes} 分钟` : `${Math.floor(minutes / 60)} 小时${minutes % 60 ? ` ${minutes % 60} 分钟` : ''}`;
   return `近期约 ${speed} 条/秒${remaining} · 预计还需约 ${duration}（按近期速度估算）`;
 }
+
+export function pipelineReceipt(task) {
+  if (task?.status === 'queued') return '后台整理已排队。';
+  if (task?.status === 'running') return '后台正在整理，未另开任务。';
+  if (task?.status === 'awaiting_agent') return '等待 Agent 领取任务。';
+  return '尚未确认排队，请查看当前整理进度。';
+}

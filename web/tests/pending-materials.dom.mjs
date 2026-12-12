@@ -33,7 +33,7 @@ globalThis.fetch=async(url,options={})=>{
   else throw new Error('Unexpected request '+url);
   return {ok:true,json:async()=>structuredClone(result)};
 };
-const button=text=>[...document.querySelectorAll('button')].find(node=>node.textContent===text);
+const button=text=>[...document.querySelectorAll('button')].find(node=>(node.getAttribute("aria-label")||node.textContent)===text);
 async function render(status,attempts=[],pending=item){if(root)await act(async()=>root.unmount());requests.length=0;skipped=false;await act(async()=>{root=mount({status,attempts,pending_materials:[pending]});});}
 async function click(text){await act(async()=>{button(text).click();});}
 after(async()=>{if(root)await act(async()=>root.unmount());dom.window.close();stop();for(const c of channels){c.port1.close();c.port2.close();}globalThis.MessageChannel=NativeChannel;await rm(directory,{recursive:true,force:true});});
@@ -41,7 +41,7 @@ after(async()=>{if(root)await act(async()=>root.unmount());dom.window.close();st
 test('an isolated child keeps explicit replanning scoped to its pending id',async()=>{
   await render(undefined,[],{...item,batch_id:'pipeline:group:synthetic-child',resume_requires_replan:true,
     reason:'Independent sibling already saved; this group remains retained'});
-  const replan=[...document.querySelectorAll('button')].find(node=>node.textContent.includes('\u91cd\u65b0\u5207\u5206'));
+  const replan=[...document.querySelectorAll('button')].find(node=>(node.getAttribute("aria-label")||node.textContent).includes('\u91cd\u65b0\u5207\u5206'));
   assert(replan&&!replan.disabled);
   await act(async()=>{replan.click();});
   assert.deepEqual(requests.find(row=>row.url.endsWith('/resume-pending')).body,{pending_id:17,replan:true});

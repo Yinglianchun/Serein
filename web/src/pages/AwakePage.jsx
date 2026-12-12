@@ -670,7 +670,7 @@ export function AwakePage({
         </div>
       </section>
 
-      {settingsOpen && <Sidebar activeArea="设置" onNavigate={navigateFromAwake} onOpenSettings={() => {}} />}
+      {settingsOpen && <Sidebar activeArea="设置" settingsPreview onNavigate={navigateFromAwake} onOpenSettings={() => {}} />}
       <SettingsPanel
         open={settingsOpen}
         onOpenEventGuide={onOpenEventGuide}

@@ -223,17 +223,17 @@ export function UsageGuide({ onOpenSettingsTab, initialPage }) {
     </section>
     <section className="settings-group usage-guide__page" {...page(8)}>
       <div className="settings-group__heading"><h3>自动 Event 会调用哪些模型</h3><p>开关允许后台处理后续新聊天，不等于打开时立刻调用，也不是每轮固定三次。</p></div>
-      <p>聊天完整成功后，用户和助手原话先进入档案；这一步不调用整理模型。文件导入和旧库迁移的历史原话默认只归档；聊天文件导入完成后可选择“立即从头摘要（后台）”，无需开启自动摘要；或选择“暂不处理，并推游标到最后一句”，只跳过这份导入。不会因打开自动摘要自动补跑。</p>
+      <p>聊天完整成功后，用户和助手原话先进入档案；这一步不调用整理模型。文件导入和旧库迁移的历史原话默认只归档；聊天文件导入完成后可选择“摘要”，无需开启自动摘要；或选择“跳过”，只跳过这份导入。不会因打开自动摘要自动补跑。</p>
       <ol>
         <li><strong>归线（Track Router）</strong>：白天同一会话累计至少五个已完成回复包，并有二十分钟停顿后，按批调用归线模型；只记录话题归属，不写 Event。若白天未归线，凌晨结算时仍可能先调用它。</li>
         <li><strong>切分（Curator）</strong>：上海时间凌晨三点后，判断 Track 材料中哪些经历构成 Event、哪些跳过或暂缓。图片先通过独立任务逐张转录；未选图片模型时用切分模型转录，仍需视觉能力。</li>
         <li><strong>Event Writer</strong>：每条拟写的 Event 分别调用写作模型，结合原话、必要前情和已有 Event 生成正文；跳过或暂缓的材料不写。<strong>建议给 Event Writer 选理解上下文和写作能力较强的模型</strong>，它要处理人物归属、因果、修订与细节取舍，不只是压缩摘要。</li>
       </ol>
       <p>调用次数随批次、审阅范围、Event 和图片变化。Curator 与 Writer 各可补读一次。文字步骤的实际模型／校验失败跨执行累计三次后暂停该批，成功结果保留；其他聊天继续，同一聊天的后续材料等待恢复。检查原因后，在原话整理页点“重试此批次”，从失败步骤继续，不从头重跑。Agent 等待、日间只归线和调用前参数错误不适用这项预算。</p>
-      <p>图片下载或转录失败时，自动摘要继续整理文字，保留其他图片的有效转录。缺少可用转录的图片只记录张数。需要补转录时，可在“原话整理”展开“图片转录记录”，点“重试这张图片”重新开放调用机会。</p>
+      <p>图片下载或转录失败时，自动摘要继续整理文字，保留其他图片的有效转录。缺少可用转录的图片只记录张数。需要补转录时，可在“原话整理”展开“图片转录记录”，点“重试”重新开放调用机会。</p>
       <p>归线材料“待修复”与模型失败暂停不同：先重新校验，无法恢复时明确确认作废本批计划并重新归线；不会自动跳过。</p>
       <p>在<SettingsLink tab="summary" onOpen={onOpenSettingsTab}>自动摘要管理</SettingsLink>可调整默认三天的 Track 回看、Writer 首轮并发数及四个默认关闭的开关：跨线联合审阅、逐条材料取舍、普通交流轮次门槛、受保护 Event 后续追加。联合审阅核对同一聊天中由明确跨线消息连接的最多三条话题线；轮次门槛要求至少两轮完整交流；受保护追加原样保留旧正文，只添加新段。保存后用于新批次，不改已有记忆或已冻结任务。</p>
-      <p>在<SettingsLink tab="summary" onOpen={onOpenSettingsTab}>自动摘要管理</SettingsLink>选择 API 时，由 Serein 向各阶段所选上游发请求；选 Agent 时，由已认证的外部执行器领取任务，实际模型调用和费用取决于它的实现。生成 Event 后，若启用了打标或检索索引，后台还可能分别调用打标模型或 Embedding；它们不属于上述三阶段。关闭自动摘要会停止定时整理调用，但原话仍保存，手动“继续整理”和其他独立功能仍可能调用各自模型。</p>
+      <p>在<SettingsLink tab="summary" onOpen={onOpenSettingsTab}>自动摘要管理</SettingsLink>选择 API 时，由 Serein 向各阶段所选上游发请求；选 Agent 时，由已认证的外部执行器领取任务，实际模型调用和费用取决于它的实现。生成 Event 后，若启用了打标或检索索引，后台还可能分别调用打标模型或 Embedding；它们不属于上述三阶段。关闭自动摘要会停止定时整理调用，但原话仍保存，手动“继续”和其他独立功能仍可能调用各自模型。</p>
       <p>模型结果可能有遗漏或误解；重要 Event 请对照绑定原话核对。三阶段选择、执行方式及模型超时在<SettingsLink tab="configuration" onOpen={onOpenSettingsTab}>配置页</SettingsLink>，上游地址与密钥在<SettingsLink tab="models" onOpen={onOpenSettingsTab}>模型页</SettingsLink>。</p>
     </section>
     </div>

@@ -30,6 +30,11 @@ globalThis.fetch=async(url,options={})=>{
     job.task={status:'queued',arguments:args};data=job.task;
   }else if(url.endsWith('/pause')){
     job.task.status='paused';data=job.task;
+  }else if(url.endsWith('/skip-summary')){
+    job.summary_choice='skip';data={status:'skipped',originals:job.inserted};
+  }else if(url.endsWith('/summarize')){
+    data={released:job.event_boundary_active,originals:job.inserted,task:{status:job.event_boundary_active?'queued':'running'}};
+    job.event_boundary_active=false;job.summary_choice=null;
   }else throw new Error('Unexpected request '+url);
   return {ok:true,json:async()=>structuredClone(data)};
 };
@@ -39,7 +44,7 @@ try{
   const path=join(directory,'bundle.mjs');await writeFile(path,output.outputFiles[0].text);
   const {act,mount,show}=await import(pathToFileURL(path));
   const wait=()=>new Promise(resolve=>setTimeout(resolve,20));
-  const button=text=>[...document.querySelectorAll('button')].find(node=>node.textContent===text);
+  const button=text=>[...document.querySelectorAll('button')].find(node=>(node.getAttribute("aria-label")||node.textContent)===text);
   const toggle=()=>[...document.querySelectorAll('label')].find(node=>node.textContent.includes('大批量导入')).querySelector('input');
   await act(async()=>{root=mount(false);await wait();});
   assert.equal(historyReads,0,'Inactive settings tab does not read import history');
@@ -92,6 +97,35 @@ try{
     assert.equal(recovery(),null,'A normal import clears the database-only notice');
   }
   assert.equal(previewRequests.length,4);assert.equal(statusScrolls,2,'Only rejected databases scroll the existing status into view');
+  let resumeRead;
+  const incoming={name:'dropped.txt',size:9,text:()=>new Promise(resolve=>{reads++;resumeRead=resolve;})};
+  function dropFile(file){
+    const event=new Event('drop',{bubbles:true,cancelable:true});
+    Object.defineProperty(event,'dataTransfer',{value:{files:[file]}});
+    upload.dispatchEvent(event);
+    assert(event.defaultPrevented);
+  }
+  await act(async()=>{dropFile({...incoming,size:32_000_001});});
+  assert.equal(reads,0);
+  await act(async()=>{upload.dispatchEvent(new Event('dragover',{bubbles:true,cancelable:true}));});
+  assert(upload.classList.contains('is-dragging'));
+  await act(async()=>{dropFile(incoming);dropFile(incoming);});
+  assert.equal(reads,1);
+  assert(input.disabled);
+  assert(!upload.classList.contains('is-dragging'));
+  await act(async()=>{resumeRead('synthetic');await wait();});
+  assert.deepEqual(previewRequests.slice(4),[{filename:'dropped.txt',content:'synthetic',mode:'conversation',tagging:false}]);
+  assert(!input.disabled);
+  Object.assign(job,{status:'completed',processed:1000,inserted:1000,task:{status:'completed'}});
+  await act(async()=>{root.unmount();root=mount();await wait();});
+  assert.match(document.querySelector('.import-preview').textContent,/已归档/);
+  const notice=()=>document.querySelector('[role="status"]').textContent;
+  await act(async()=>{button('跳过这份文件，保留原话').click();await wait();});
+  assert.match(notice(),/跳过/);
+  await act(async()=>{button('立即从头摘要（后台）').click();await wait();});
+  assert.match(notice(),/排队/);
+  await act(async()=>{button('继续后台摘要').click();await wait();});
+  assert.match(notice(),/正在整理/);
   console.log('PASS import DOM: opt-in, request body, running controls, ETA, pause/reload, database rejection and normal previews');
   await act(async()=>root.unmount());root=null;
 }finally{
