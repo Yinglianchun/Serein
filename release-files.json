@@ -620,6 +620,7 @@
   "web/tests/import-batches.dom.mjs",
   "docs/import-performance.md",
   "src/serein/recall/embedding_batches.py",
+  "src/serein/recall/embedding_pacing.py",
   "tests/test_index_throughput.py",
   "scripts/benchmark_memory_jobs.py",
   "web/tests/index-throughput.dom.mjs",

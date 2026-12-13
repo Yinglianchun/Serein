@@ -256,6 +256,7 @@ class RecallPatch(BaseModel):
     passage_min_chars: int | None = Field(default=None, ge=1, le=100000, strict=True)
     embedding_batch_size: int | None = Field(default=None, ge=1, le=64, strict=True)
     embedding_concurrency: int | None = Field(default=None, ge=1, le=4, strict=True)
+    embedding_min_interval_ms: int | None = Field(default=None, ge=0, le=60000, strict=True)
     index_catch_up: bool | None = Field(default=None, strict=True)
     cooldown_mode: Literal['rounds', 'hours'] | None = None
     cooldown_rounds: int | None = Field(default=None, ge=1, le=10000, strict=True)
@@ -263,7 +264,7 @@ class RecallPatch(BaseModel):
 
     @field_validator('direct_threshold', 'body_candidate_threshold', 'cue_candidate_threshold',
                      'direct_pool_limit', 'passages_enabled', 'passage_min_chars',
-                     'embedding_batch_size', 'embedding_concurrency', 'index_catch_up',
+                     'embedding_batch_size', 'embedding_concurrency', 'embedding_min_interval_ms', 'index_catch_up',
                      'cooldown_mode', 'cooldown_rounds', 'cooldown_hours', mode='before')
     @classmethod
     def reject_null(cls, value):
@@ -458,7 +459,7 @@ def routes(settings, auth):
         return {**read_settings(settings.database, public=True), 'recall':{key:getattr(policy,key) for key in
                 ('direct_threshold','body_candidate_threshold','cue_candidate_threshold',
                  'direct_pool_limit','passages_enabled','passage_min_chars',
-                 'embedding_batch_size','embedding_concurrency','index_catch_up',
+                 'embedding_batch_size','embedding_concurrency','embedding_min_interval_ms','index_catch_up',
                  'cooldown_mode','cooldown_rounds','cooldown_hours')},
                 'memory_ready': status['ready'], 'memory_status':status,
                 'index_status':index_status(settings.database)}

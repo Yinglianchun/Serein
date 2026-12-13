@@ -66,8 +66,12 @@ try{
   assert.deepEqual(saves.at(-1).recall,{cooldown_mode:'hours'});
   await number('冷却小时数','6');await blur('冷却小时数');
   assert.deepEqual(saves.at(-1).recall,{cooldown_hours:6});
+  assert.equal(input('最小请求间隔').value,'0');
+  await number('最小请求间隔','1500');await blur('最小请求间隔');
+  assert.deepEqual(saves.at(-1).recall,{embedding_min_interval_ms:1500});
   await act(async()=>{root.unmount();root=mount();await wait();});
   assert.equal(input('冷却小时数').value,'6');
+  assert.equal(input('最小请求间隔').value,'1500');
   assert.equal(input('向量每批条数').value,'32');
   assert.equal(input('向量请求并发数').value,'2');
   assert.equal(input('加快后台索引追赶').checked,true);
@@ -75,7 +79,7 @@ try{
   assert.equal(input('保留最近对话轮数').value,'12');
   await number('保留最近对话轮数','201');
   await clickButton('保存裁剪');
-  assert.equal(saves.length,6);
+  assert.equal(saves.length,7);
   assert.equal(input('保留最近对话轮数').validity.rangeOverflow,true);
   await act(async()=>input('上下文裁剪').click());
   assert.equal(state.upstream.context_trim_enabled,true);

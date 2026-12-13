@@ -64,3 +64,32 @@ def test_instruction_prefix_is_part_of_preserved_truncation_contract(client):
     client.profile['max_chars'] = 40
     assert client.prepare('x' * 60, 'Retrieve memories') == ('Instruct: Retrieve memories\nQuery: ' + 'x' * 60)[:40]
     assert client.prepare('x' * 60, 'Store memories', kind='Document') == ('Instruct: Store memories\nDocument: ' + 'x' * 60)[:40]
+
+
+def test_index_pacing_shares_origins_across_clients_and_skips_online_queries(client, monkeypatch):
+    from serein.recall import embedding_pacing
+
+    clock = [0.0]
+    monkeypatch.setattr(embedding_pacing, '_pacers', {})
+    monkeypatch.setattr(embedding_pacing, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(embedding_pacing, 'sleep', lambda delay: clock.__setitem__(0, clock[0] + delay))
+    assert embedding_pacing.index_pacer(client.endpoint, 0) is None
+    other = embedding_pacing.index_pacer('https://another.example/v1/embeddings', 1500)
+    background = embedding_pacing.index_pacer(client.endpoint, 1500)
+    prepare = embedding_pacing.index_pacer('https://embedding.example:443/other/embeddings', 1500)
+    starts = []
+
+    def respond(request):
+        starts.append(clock[0])
+        return httpx.Response(200, json={"model": "test-model", "data": [{"embedding": [1, 0]}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        prepare()  # A dimension probe has taken the first slot.
+        other()    # A different upstream is unaffected.
+        assert clock[0] == 0
+        client.query("foreground", client=http)
+        client.before_request = background
+        client.documents(["indexed"], client=http)
+        client.before_request = prepare
+        client.query("routing seed", client=http)
+    assert starts == [0, 1.5, 3.0]

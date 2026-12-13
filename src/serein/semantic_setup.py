@@ -29,7 +29,11 @@ def prepare(settings, profile_path, examples_path):
         if existing and any(json.loads(existing.get(k,'null'))!=json.loads(v) for k,v in proposed.items()):
             raise ValueError('Profile changed; rebuild a separate disposable index before re-embedding')
         conn.executemany('INSERT OR REPLACE INTO settings VALUES (?,?)', proposed.items())
-    client=EmbeddingClient(settings.database,settings.index,**settings.embedding)
+    from .configured_models import recall_settings
+    from .recall.policy import RecallPolicy
+    from .recall.embedding_pacing import index_embedding_options
+    interval = RecallPolicy.from_config(recall_settings(settings)).embedding_min_interval_ms
+    client=EmbeddingClient(settings.database, settings.index, **index_embedding_options(settings, interval))
     source=json.loads(Path(examples_path).read_text('utf-8'))
     from .deployment import identity
     names=identity(settings.database)

@@ -109,6 +109,8 @@ def prepare_selected(settings, *, before_fill=None, reuse_existing_vectors=False
     import httpx
     from .recall.index import build_index
     from .recall.vectors import fill_vectors
+    from .recall.policy import RecallPolicy
+    from .recall.embedding_pacing import index_pacer
     from .recall.passages import fill_passages
     from .recall.reuse_vectors import compatible_index, copy_vectors
     from .semantic_setup import prepare
@@ -122,8 +124,13 @@ def prepare_selected(settings, *, before_fill=None, reuse_existing_vectors=False
         root=effective.index.parent;root.mkdir(parents=True,exist_ok=True)
         (root/'ready.json').unlink(missing_ok=True)
         # Discovery is explicit: clicking Prepare authorizes this provider request.
+        endpoint = effective.embedding['endpoint']
+        interval = RecallPolicy.from_config(effective.recall).embedding_min_interval_ms
+        pace = index_pacer(endpoint, interval)
         with httpx.Client(timeout=30,follow_redirects=False) as client:
-            response=client.post(model['base_url']+'/embeddings',json={'model':model['model'],'input':'dimension probe','encoding_format':'float'},
+            if pace is not None:
+                pace()
+            response=client.post(endpoint,json={'model':model['model'],'input':'dimension probe','encoding_format':'float'},
                 headers={'Authorization':'Bearer '+model['api_key']} if model.get('api_key') else {})
         check_response(response)
         try:

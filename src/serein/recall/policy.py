@@ -19,6 +19,7 @@ class RecallPolicy:
     passage_min_chars: int = 500
     embedding_batch_size: int = 16
     embedding_concurrency: int = 1
+    embedding_min_interval_ms: int = 0
     index_catch_up: bool = False
     cooldown_mode: str = 'rounds'
     cooldown_rounds: int = 5
@@ -26,7 +27,7 @@ class RecallPolicy:
 
     @classmethod
     def from_config(cls, raw):
-        unknown = raw.keys() - {"direct_threshold", "body_candidate_threshold", "cue_candidate_threshold", "direct_pool_limit", "max_cards", "candidate_limit", "domains", "domain_rules", "routing_file", "germany_policy_file", "passages_enabled", "passage_min_chars", "embedding_batch_size", "embedding_concurrency", "index_catch_up", "cooldown_mode", "cooldown_rounds", "cooldown_hours"}
+        unknown = raw.keys() - {"direct_threshold", "body_candidate_threshold", "cue_candidate_threshold", "direct_pool_limit", "max_cards", "candidate_limit", "domains", "domain_rules", "routing_file", "germany_policy_file", "passages_enabled", "passage_min_chars", "embedding_batch_size", "embedding_concurrency", "embedding_min_interval_ms", "index_catch_up", "cooldown_mode", "cooldown_rounds", "cooldown_hours"}
         if unknown:
             raise ValueError(f"Unknown recall policy fields: {', '.join(sorted(unknown))}")
         policy = cls(**raw)
@@ -39,6 +40,8 @@ class RecallPolicy:
             raise ValueError('embedding_batch_size must be an integer between 1 and 64')
         if type(policy.embedding_concurrency) is not int or not 1<=policy.embedding_concurrency<=4:
             raise ValueError('embedding_concurrency must be an integer between 1 and 4')
+        if type(policy.embedding_min_interval_ms) is not int or not 0 <= policy.embedding_min_interval_ms <= 60000:
+            raise ValueError('embedding_min_interval_ms must be an integer between 0 and 60000')
         if type(policy.index_catch_up) is not bool:raise ValueError('index_catch_up must be boolean')
         if type(policy.direct_pool_limit) is not int or not 6 <= policy.direct_pool_limit <= 100:
             raise ValueError('direct_pool_limit must be an integer between 6 and 100')

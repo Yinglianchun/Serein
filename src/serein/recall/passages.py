@@ -188,12 +188,14 @@ def fill_passages(settings, *, client=None, batch_size=None, concurrency=None, p
     from ..configured_models import recall_settings
     from .policy import RecallPolicy
     from .embedding_batches import request_batches
+    from .embedding_pacing import index_embedding_options
     policy=RecallPolicy.from_config(recall_settings(settings))
     if not policy.passages_enabled:
         return {'status':'disabled','planned':0,'embedded':0,'requests':0,'canonical_writes':0}
     batch_size=policy.embedding_batch_size if batch_size is None else batch_size
     concurrency=policy.embedding_concurrency if concurrency is None else concurrency
-    client=client or EmbeddingClient(settings.database,settings.index,**settings.embedding)
+    client=client or EmbeddingClient(settings.database, settings.index,
+        **index_embedding_options(settings, policy.embedding_min_interval_ms))
     document_ids=None if document_ids is None else set(document_ids)
     prepare_passages(settings,document_ids=document_ids,client=client)
     reused = 0

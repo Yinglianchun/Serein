@@ -137,6 +137,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
   const [pipelineDraft,setPipelineDraft]=useState({});
   const embeddingBatchSize=indexDraft.embedding_batch_size ?? config?.recall?.embedding_batch_size ?? 16;
   const embeddingConcurrency=indexDraft.embedding_concurrency ?? config?.recall?.embedding_concurrency ?? 1;
+  const embeddingInterval=indexDraft.embedding_min_interval_ms ?? config?.recall?.embedding_min_interval_ms ?? 0;
   const passagesEnabled=passageDraft.passages_enabled ?? config?.recall?.passages_enabled ?? false;
   const passageMinChars=passageDraft.passage_min_chars ?? config?.recall?.passage_min_chars ?? 500;
   const threshold=recallThreshold ?? config?.recall?.direct_threshold ?? 0.65;
@@ -423,6 +424,10 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
         <label className="settings-field">向量请求并发数<input type="number" min="1" max="4" step="1" disabled={working} value={embeddingConcurrency}
           onChange={event=>setIndexDraft(current=>({...current,embedding_concurrency:event.target.value}))}
           onBlur={event=>saveNumber('recall','embedding_concurrency',event.target,config.recall?.embedding_concurrency??1,setIndexDraft)}/></label>
+        <label className="settings-field">最小请求间隔（毫秒）<input type="number" required min="0" max="60000" step="1" disabled={working} value={embeddingInterval}
+          onChange={event=>setIndexDraft(current=>({...current,embedding_min_interval_ms:event.target.value}))}
+          onBlur={event=>saveNumber('recall','embedding_min_interval_ms',event.target,config.recall?.embedding_min_interval_ms??0,setIndexDraft)}/></label>
+        <p className="model-connection-help">只限制建索引的向量请求，不延迟日常召回。0 为关闭；1500 表示每次请求的开始时间至少相隔 1.5 秒。</p>
         <label className="settings-toggle"><span><strong>加快后台索引追赶</strong><small>有积压时，每轮最多处理 500 条待办，并连续推进；关闭时沿用每轮 100 条、间隔 5 秒。失败暂停和显式恢复规则保持不变。</small></span>
           <input type="checkbox" role="switch" disabled={working} checked={config.recall?.index_catch_up ?? false}
             onChange={event=>saveConfiguration('recall','index_catch_up',event.target.checked)}/></label>

@@ -73,6 +73,7 @@ def test_passage_settings_are_optional_strict_and_independent(deployment):
         'direct_threshold': .65, 'body_candidate_threshold': .5, 'cue_candidate_threshold': .55,
         'direct_pool_limit': 20, 'passages_enabled': False, 'passage_min_chars': 500,
         'embedding_batch_size': 16, 'embedding_concurrency': 1, 'index_catch_up': False,
+        'embedding_min_interval_ms': 0,
         'cooldown_mode': 'rounds', 'cooldown_rounds': 5, 'cooldown_hours': 24,
     }
     for key, value in expected_defaults.items():
@@ -86,6 +87,10 @@ def test_passage_settings_are_optional_strict_and_independent(deployment):
             assert client.patch('/v1/settings',json={'recall':{field:value}}).status_code==422
             with pytest.raises(ValueError):save_settings(settings.database,{'recall':{field:value}})
     assert client.patch('/v1/settings',json={'recall':{'passages_enabled':False}}).json()['recall']['passage_min_chars']==800
+    saved=client.patch('/v1/settings',json={'recall':{'embedding_min_interval_ms':1500}})
+    assert saved.status_code==200 and client.get('/v1/settings').json()['recall']['embedding_min_interval_ms']==1500
+    assert client.patch('/v1/settings',json={'recall':{'embedding_min_interval_ms':-1}}).status_code==422
+
 
 
 def test_recall_threshold_persists_and_validates_without_repreparing(deployment):

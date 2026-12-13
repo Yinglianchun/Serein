@@ -36,7 +36,13 @@ def cue_index(settings, *, writable=False, profile=None):
     from ..deployment import task_model
     from ..core.store import digest, encode
     cfg=config(settings)
-    client=EmbeddingClient(settings.database,settings.index,**settings.embedding) if writable else None
+    client = None
+    if writable:
+        from ..configured_models import recall_settings
+        from .policy import RecallPolicy
+        from .embedding_pacing import index_embedding_options
+        interval = RecallPolicy.from_config(recall_settings(settings)).embedding_min_interval_ms
+        client = EmbeddingClient(settings.database, settings.index, **index_embedding_options(settings, interval))
     if profile is None:
         import json
         with Search(settings.database,settings.index) as search:

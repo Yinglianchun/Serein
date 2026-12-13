@@ -58,7 +58,7 @@ API 执行支持“自动摘要管理 → Event Writer 首轮并发数”1–8�
 
 后台增量处理不再每轮调用全库向量覆盖统计；完整补齐与显式覆盖查询仍返回全库结果。正式实体索引按本轮文档 ID 更新。启用兼容实体 scope 时，其全库同步保持原有证据和 Arc 规则，未改成局部推断。
 
-API 可保存 `recall.embedding_batch_size`、`recall.embedding_concurrency`、`recall.index_catch_up`。TOML 使用相同的 `[recall]` 字段，已保存的实例设置优先。命令行的 `fill-vectors`、`fill-passages` 可用 `--batch-size` 和 `--concurrency` 覆盖保存值。
+API 可保存 `recall.embedding_batch_size`、`recall.embedding_concurrency`、`recall.embedding_min_interval_ms`、`recall.index_catch_up`。TOML 使用相同的 `[recall]` 字段，已保存的实例设置优先。遇到 429 时，可设最小请求间隔（毫秒，`0` 为关闭）；同一服务进程内，同上游的建索引请求共享节奏，不延迟聊天召回。这不是上游账户的全局配额保证。命令行的 `fill-vectors`、`fill-passages` 可用 `--batch-size` 和 `--concurrency` 覆盖保存值。
 
 ## 离线索引与 Writer 测量
 

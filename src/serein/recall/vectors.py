@@ -42,12 +42,14 @@ def fill_vectors(settings, *, batch_size=None, concurrency=None, limit=None, cli
     from ..configured_models import recall_settings
     from .policy import RecallPolicy
     from .embedding_batches import request_batches
+    from .embedding_pacing import index_embedding_options
     policy=RecallPolicy.from_config(recall_settings(settings))
     batch_size=policy.embedding_batch_size if batch_size is None else batch_size
     concurrency=policy.embedding_concurrency if concurrency is None else concurrency
     if type(batch_size) is not int or not 1 <= batch_size <= 64 or (limit is not None and limit < 1):
         raise ValueError("batch_size must be 1..64 and limit must be positive")
-    client = client or EmbeddingClient(settings.database, settings.index, **settings.embedding)
+    client = client or EmbeddingClient(settings.database, settings.index,
+        **index_embedding_options(settings, policy.embedding_min_interval_ms))
     if document_ids is None:
         with Search(settings.database, settings.index) as search:
             document_ids = [row[0] for row in search.reader.store.conn.execute(

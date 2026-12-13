@@ -54,7 +54,7 @@ def check_response(response):
 
 
 class EmbeddingClient:
-    def __init__(self, database, index, endpoint, api_key_env=None, api_key=None, tokenizer=None):
+    def __init__(self, database, index, endpoint, api_key_env=None, api_key=None, tokenizer=None, *, before_request=None):
         with Search(database, index) as search:
             settings = dict(search.conn.execute("SELECT key,value FROM settings WHERE key LIKE 'embedding_%'"))
         if "embedding_profile" not in settings or "embedding_dimension" not in settings:
@@ -67,6 +67,7 @@ class EmbeddingClient:
             raise EmbeddingPermanentError("Embedding endpoint must use HTTPS and match the cached provider host")
         self.endpoint, self.api_key_env = endpoint, api_key_env
         self.api_key = api_key
+        self.before_request = before_request
         from .token_window import TokenWindow
         self.window = TokenWindow(tokenizer) if tokenizer else None
 
@@ -101,6 +102,8 @@ class EmbeddingClient:
         owned = client is None
         client = client or httpx.Client(timeout=20, follow_redirects=False)
         try:
+            if self.before_request is not None:
+                self.before_request()
             response = client.post(self.endpoint, json=payload, headers={"Authorization": f"Bearer {key}"} if key else {})
             check_response(response)
             result = response.json()

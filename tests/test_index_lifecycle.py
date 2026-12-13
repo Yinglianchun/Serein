@@ -188,7 +188,13 @@ def test_replacement_retains_explicit_lexical_vector_and_historical_reads(runtim
 
 def test_model_switch_explicit_reprepare_reconciles_cached_lifecycle_state(runtime, monkeypatch):
     settings, client, embeddings, event, scene = runtime
+    from serein.recall import embedding_pacing
+    clock = [0.0]
+    monkeypatch.setattr(embedding_pacing, '_pacers', {})
+    monkeypatch.setattr(embedding_pacing, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(embedding_pacing, 'sleep', lambda delay: clock.__setitem__(0, clock[0] + delay))
     requests = []
+    calls = []
     original_init = httpx.Client.__init__
 
     def respond(request):
@@ -198,6 +204,7 @@ def test_model_switch_explicit_reprepare_reconciles_cached_lifecycle_state(runti
         texts = payload['input']
         texts = texts if isinstance(texts, list) else [texts]
         requests.extend(texts)
+        calls.append((clock[0], isinstance(payload['input'], list)))
         return httpx.Response(200, json={'model': payload['model'], 'data': [
             {'index': i, 'embedding': [1, 0]} for i in range(len(texts))]})
 
@@ -209,7 +216,7 @@ def test_model_switch_explicit_reprepare_reconciles_cached_lifecycle_state(runti
     response = client.patch('/v1/settings', json={'models': [
         {'id': name, 'label': name, 'model': name, 'protocol': 'openai',
          'base_url': 'https://synthetic.invalid/v1'} for name in ('model-a', 'model-b')],
-        'assignments': {'reranker': 'model-b'}})
+        'assignments': {'reranker': 'model-b'}, 'recall': {'embedding_min_interval_ms': 1500}})
     assert response.status_code == 200, response.text
     indexes = []
     for name in ('model-a', 'model-b'):
@@ -222,6 +229,8 @@ def test_model_switch_explicit_reprepare_reconciles_cached_lifecycle_state(runti
         assert_indexed(selected.index, scene)
         update_pending(settings)
     assert indexes[0] != indexes[1]
+    assert len(calls) > 4 and any(is_batch for _, is_batch in calls)
+    assert all(b[0] - a[0] >= 1.5 for a,b in zip(calls, calls[1:]))
 
     def select(name):
         response = client.patch('/v1/settings', json={'assignments': {'embedding': name}})
