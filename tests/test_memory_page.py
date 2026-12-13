@@ -141,3 +141,28 @@ def test_event_order_within_one_minute(live):
     items = client.get('/api/fact-events?type=event&memory_page=1').json()['items']
     assert [event['body'] for event in items] == expected
     assert [event['body'] for event in page(client, 'event')['items']] == expected
+
+
+def test_equal_time_opaque_ids_follow_archive_not_selection_or_lexical_order(live):
+    from serein.compat.raw_archive import raw_archive
+
+    settings, _ = live
+    stamp = '2026-01-02T03:04:00Z'
+    expected = ['z-question', 'a-reply']
+    raw_archive(settings).ingest([
+        {'source_event_id': mid, 'role': role, 'created_at': stamp, 'session_id': 'one', 'text': mid}
+        for mid, role in zip(expected, ['user', 'assistant'])], source='synthetic')
+    refs = [{'source_system': 'synthetic', 'session_id': 'one', 'message_id': mid,
+             'role': role, 'created_at': stamp, 'content': mid, 'binding_method': 'archive_pipeline',
+             'evidence_kind': 'primary' if role == 'user' else 'supporting'}
+            for mid, role in zip(reversed(expected), ['assistant', 'user'])]
+    with Store(settings.database) as store:
+        store.create('scene_tie', 'scene', 'Time', 'Synthetic')
+    scenes = Scenes(settings.database)
+    scenes.bind('scene_tie', refs)
+    events = Events(settings.database)
+    event_id = events.write_many([{**item(), 'source_refs': refs}])['items'][0]['item_id']
+    assert [r['message_id'] for r in scenes.evidence('scene_tie')['evidence_refs']] == expected
+    assert [r['message_id'] for r in events.read(event_id, include_sources=True)['source_refs']] == expected
+    with Reader(settings.database) as reader:
+        assert [r['content'] for r in reader.read(event_id)['evidence']] == expected

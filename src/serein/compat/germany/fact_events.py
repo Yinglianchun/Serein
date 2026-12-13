@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ...core.store import source_order
+from ...core.store import ordered_sources
 from .evidence import normalize_evidence_ref
 
 
@@ -2057,9 +2057,8 @@ class FactEventStore:
             ).fetchall()
             payload["source_refs"] = [
                 {key: ref[key] for key in ref.keys() if key not in {"id", "item_id"}}
-                for ref in refs
+                for ref in ordered_sources(conn, refs)
             ]
-            payload["source_refs"].sort(key=lambda r: source_order(r["created_at"], r["message_id"]))
             payload["source_count"] = len(payload["source_refs"])
         else:
             payload["source_count"] = int(

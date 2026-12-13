@@ -3,6 +3,7 @@
 import hashlib
 import json
 import sqlite3
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,8 +14,8 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def source_order(created_at, message_id):
-    """Original chat order. Naive source timestamps are UTC, as in the Event reader."""
+def _source_time(created_at):
+    """Naive source timestamps are UTC, as in the Event reader."""
     try:
         stamp = datetime.fromisoformat(str(created_at).strip())
         if stamp.tzinfo is None:
@@ -22,8 +23,31 @@ def source_order(created_at, message_id):
         stamp = stamp.astimezone(timezone.utc)
     except (ValueError, OverflowError):
         stamp = datetime.max.replace(tzinfo=timezone.utc)
-    key = str(message_id or '')
-    return stamp, int(key) if key.isdecimal() else 0
+    return stamp
+
+
+def ordered_sources(conn, rows):
+    """Read in chat order without changing stored evidence or write fingerprints."""
+    rows = list(rows)
+    if len(rows) < 2:
+        return rows
+    times = [_source_time(row['created_at']) for row in rows]
+    counts = Counter(times)
+    ids = [str(row['message_id'] or '') for row in rows]
+    positions = [int(key) if key.isdecimal() else 0 for key in ids]
+    # Opaque import/chat IDs have no lexical order. Resolve tied messages together,
+    # only where the original transcript is available in this database.
+    tied = [[i, row['source_system'], row['session_id'], ids[i]] for i, row in enumerate(rows)
+            if counts[times[i]] > 1 and ids[i] and not ids[i].isdecimal()]
+    if tied and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_events'").fetchone():
+        for index, raw_id in conn.execute("""
+                SELECT json_extract(k.value,'$[0]'), r.id FROM json_each(?) k
+                JOIN raw_events r ON r.source=json_extract(k.value,'$[1]')
+                    AND r.session_id=json_extract(k.value,'$[2]')
+                    AND r.source_event_id=json_extract(k.value,'$[3]') AND r.source_event_id!=''
+                """, (encode(tied),)):
+            positions[index] = raw_id
+    return [rows[i] for i in sorted(range(len(rows)), key=lambda i: (times[i], positions[i]))]
 
 
 def encode(value):

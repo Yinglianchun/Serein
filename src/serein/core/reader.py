@@ -5,7 +5,7 @@ import json
 import re
 
 from .notebook import read_entry, resolve_entry
-from .store import Store, source_order
+from .store import Store, ordered_sources
 
 
 KINDS = {"scene", "event", "narrative", "diary", "darkroom", "upload", "shadow", "dream"}
@@ -145,7 +145,11 @@ class Reader:
             rows = self.store.conn.execute("""
                 SELECT b.*,s.source_key,s.content,s.content_sha256,
                     coalesce(json_extract(b.metadata_json,'$.created_at'),
-                             json_extract(s.metadata_json,'$.created_at')) AS stamp,
+                             json_extract(s.metadata_json,'$.created_at')) AS created_at,
+                    coalesce(json_extract(b.metadata_json,'$.source_system'),
+                             json_extract(s.metadata_json,'$.source_system')) AS source_system,
+                    coalesce(json_extract(b.metadata_json,'$.session_id'),
+                             json_extract(s.metadata_json,'$.session_id')) AS session_id,
                     coalesce(json_extract(b.metadata_json,'$.message_id'),
                              json_extract(s.metadata_json,'$.message_id')) AS message_id
                 FROM evidence_bindings b JOIN sources s ON s.id=b.source_id
@@ -153,7 +157,7 @@ class Reader:
             result["evidence"] = [{"binding_id": row["id"], "source_id": row["source_id"],
                                    "source_key": row["source_key"], "content": row["content"],
                                    "content_sha256": row["content_sha256"], "metadata": json.loads(row["metadata_json"])}
-                                  for row in sorted(rows, key=lambda r: source_order(r["stamp"], r["message_id"]))]
+                                  for row in ordered_sources(self.store.conn, rows)]
         return result
 
     def _material_references(self, document):
