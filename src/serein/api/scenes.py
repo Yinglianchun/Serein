@@ -7,7 +7,7 @@ import re
 import asyncio
 from fastapi import APIRouter, HTTPException, Query
 
-from ..compat.scenes import Scenes, scene_payload
+from ..compat.scenes import Scenes, ordered_scene_ids, scene_payload
 from ..compat.events import Events
 from ..core.reader import Reader
 from ..core.store import digest,encode
@@ -66,12 +66,11 @@ def routes(settings,services,auth):
         for r in conn.execute("SELECT * FROM personal_records WHERE scope='annotation' AND deleted=0"
                               + scope + " ORDER BY created_at,key", ids or []):
             annotations.setdefault(r['document_id'], []).append({**json.loads(r['payload_json']), 'id':r['key'], 'revision':r['revision']})
-        keys = ids if ids is not None else [r[0] for r in conn.execute(
-            "SELECT id FROM documents WHERE kind='scene' AND lifecycle!='deleted'")]
+        keys = ids if ids is not None else ordered_scene_ids(conn)
         for key in keys:
             mark = marks.get(key)
             obj=reader.read(key,with_evidence=False);doc=obj['document'];meta=scene_payload(doc)['metadata']
-            items.append({'source_id':key,'title':doc['title'],'date':str(meta.get('date') or meta.get('event_date') or meta.get('created') or '')[:10],
+            items.append({'source_id':key,'title':doc['title'],'date':str(meta.get('date') or meta.get('event_date') or meta.get('created') or doc['created_at'])[:10],
                 'content':doc['body_md'].strip(),'author':str(meta.get('author') or names['ai_name']),'object_kind':'scene',
                 'status':'已沉底' if obj['status']=='archived' else '可浮现','storage_status':obj['status'],
                 'type':meta['type'],'active':meta['active'],'scene_status':meta['scene_status'],'status_consistent':True,

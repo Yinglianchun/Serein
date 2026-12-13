@@ -3,6 +3,8 @@ from test_live_clients import live
 from test_live_events import item
 from test_live_relations import seed
 from serein.compat.events import Events
+from serein.compat.scenes import Scenes
+from serein.core.reader import Reader
 from serein.core.personal import Personal
 from serein.core.store import Store
 
@@ -77,3 +79,65 @@ def test_filtered_scene_keeps_related_navigation(live):
     result = page(client, 'scene', query='听了一整晚')
     assert [r['source_id'] for r in result['scenes']] == [source]
     assert result['relatedTitles'][target] and len(result['edges']) == 1
+
+
+def test_same_day_scenes_use_recorded_time_before_paging(live):
+    settings, client = live
+    with Store(settings.database) as store, store.transaction():
+        for n in range(51):
+            store.create(f'scene_{50-n:03}', 'scene', 'Time', 'Synthetic',
+                         metadata={'date': '2026-01-02', 'created': f'2026-01-02T04:{n:02}:00Z'})
+        store.create('scene_z', 'scene', 'Time', 'Earlier in UTC',
+                     metadata={'date': '2026-01-02', 'created': '2026-01-02T11:59:00+08:00'},
+                     updated_at='2026-02-01T00:00:00Z')
+        store.create('scene_backdated', 'scene', 'Time', 'Backdated',
+                     metadata={'date': '2026-01-01', 'created': '2026-01-03T10:00:00Z'})
+    expected = [f'scene_{n:03}' for n in range(51)] + ['scene_z', 'scene_backdated']
+
+    def ids(result):
+        return [row['source_id'] for row in result['scenes']]
+
+    url = '/api/serein/memory-projection'
+    assert ids(client.post(url, json={}).json()) == expected
+    assert ids(page(client, 'scene', query='Time')) == expected[:50]
+    assert ids(page(client, 'scene', locate='scene_050')) == expected[50:]
+    assert [r['id'] for r in page(client, 'scene', selection=True)['selection']] == expected
+    assert [r['id'] for r in client.get('/api/handoff-scenes').json()['items']] == expected
+
+
+def test_originals_order_by_instant_then_numeric_message_across_reads(live):
+    settings, client = live
+    event = item()
+    ref = event['source_refs'][0]
+    refs = [{**ref, 'message_id': mid, 'content': mid, 'created_at': stamp,
+             'evidence_kind': 'primary' if mid == '9' else 'supporting'}
+            for mid, stamp in [('11', '2026-01-02 03:05:00'), ('10', '2026-01-02T03:04:00Z'),
+                               ('9', '2026-01-02T11:04:00+08:00'), ('8', '2026-01-02T03:03:59Z')]]
+    with Store(settings.database) as store:
+        store.create('scene_time', 'scene', 'Time', 'Synthetic')
+    scenes = Scenes(settings.database)
+    bound = scenes.bind('scene_time', refs)
+    expected = ['8', '9', '10', '11']
+    assert [r['message_id'] for r in bound['evidence_refs']] == expected
+    event_id = Events(settings.database).write_many([{**event, 'source_refs': refs}])['items'][0]['item_id']
+    with Reader(settings.database) as reader:
+        for doc in ('scene_time', event_id):
+            assert [r['content'] for r in reader.read(doc)['evidence']] == expected
+    result = client.post('/api/fact-events/read-many', json={'item_ids': [event_id], 'include_sources': True}).json()
+    assert [r['message_id'] for r in result['items'][0]['source_refs']] == expected
+    removed = scenes.unbind('scene_time', [bound['evidence_refs'][1]['id']])
+    assert [r['message_id'] for r in removed['evidence_refs']] == ['8', '10', '11']
+
+
+def test_event_order_within_one_minute(live):
+    settings, client = live
+    rows = []
+    for n in range(10):
+        event = item(f'Time {n}', f'test:{n}')
+        event['source_refs'][0].update(message_id=str(n + 10), created_at=f'2026-01-02T04:30:0{n}Z')
+        rows.append(event)
+    Events(settings.database).write_many(rows)
+    expected = [event['body'] for event in reversed(rows)]
+    items = client.get('/api/fact-events?type=event&memory_page=1').json()['items']
+    assert [event['body'] for event in items] == expected
+    assert [event['body'] for event in page(client, 'event')['items']] == expected

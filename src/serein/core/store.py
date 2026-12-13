@@ -13,6 +13,19 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def source_order(created_at, message_id):
+    """Original chat order. Naive source timestamps are UTC, as in the Event reader."""
+    try:
+        stamp = datetime.fromisoformat(str(created_at).strip())
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        stamp = stamp.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        stamp = datetime.max.replace(tzinfo=timezone.utc)
+    key = str(message_id or '')
+    return stamp, int(key) if key.isdecimal() else 0
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 

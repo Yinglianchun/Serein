@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from ..compat.events import Events
+from ..compat.scenes import SCENE_DAY_SQL, SCENE_TIME_SQL
 from ..compat.germany.fact_events import _normalized_search_text
 from ..core.personal import Personal
 
@@ -42,8 +43,7 @@ def select_page(store, request):
     if kind == 'scene':
         conn.create_function('scene_text', 2, _scene_text)
         base = f"""SELECT d.id, d.updated_at, d.lifecycle AS state, {favorite} AS favorite,
-            substr(coalesce(nullif(json_extract(r.metadata_json,'$.date'),''),
-              nullif(json_extract(r.metadata_json,'$.event_date'),''),json_extract(r.metadata_json,'$.created'),''),1,10) AS stamp,
+            {SCENE_DAY_SQL} AS stamp, {SCENE_TIME_SQL} AS recorded,
             r.title, r.body_md
             FROM documents d JOIN revisions r ON r.document_id=d.id AND r.number=d.revision
             LEFT JOIN personal_records f ON f.scope='favorite' AND f.key=d.id
@@ -54,7 +54,7 @@ def select_page(store, request):
             AND instr(fold(json_extract(a.payload_json,'$.author')||' '||json_extract(a.payload_json,'$.content')),:needle))"""
     elif kind == 'preference':
         conn.create_function('preference_text', 1, _preference_text)
-        base = """SELECT key AS id, updated_at AS stamp, payload_json,
+        base = """SELECT key AS id, updated_at AS stamp, NULL AS recorded, payload_json,
             json_extract(payload_json,'$.subject') AS subject FROM personal_records
             WHERE scope='preference' AND deleted=0"""
         views = {'all': '1', 'user': "subject='user'", 'ai': "subject='ai'", 'shared': "subject='shared'"}
@@ -62,7 +62,8 @@ def select_page(store, request):
     else:
         base = f"""SELECT e.item_id AS id, e.status AS state, {favorite} AS favorite,
             coalesce(nullif(e.local_end_date,''),e.local_date)||'T'||
-            coalesce(nullif(e.local_end_time,''),e.local_start_time) AS stamp, e.title, e.body
+            coalesce(nullif(e.local_end_time,''),e.local_start_time) AS stamp,
+            julianday(e.source_ended_at) AS recorded, e.title, e.body
             FROM fact_events e LEFT JOIN personal_records f ON f.scope='favorite' AND f.key=e.item_id
             WHERE e.item_type=:kind AND e.status IN ('active','archived')"""
         views = {'all': "state='active'", 'archived': "state='archived'", 'favorite': 'favorite'}
@@ -74,7 +75,7 @@ def select_page(store, request):
     where = f'FROM ({base}) b WHERE {views[request.view]}'
     if params['needle']:
         where += f' AND ({search})'
-    order = 'ORDER BY stamp DESC, id DESC'
+    order = 'ORDER BY stamp DESC, recorded DESC, id DESC'
     if request.selection:
         # Explicit select-all needs only stable identities and Scene write preconditions.
         cols = 'id,updated_at' if kind == 'scene' else 'id'

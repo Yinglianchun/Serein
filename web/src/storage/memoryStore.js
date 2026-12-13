@@ -137,9 +137,8 @@ export function mergeLiveMemoryProjection(snapshotScenes, liveProjection, { incl
   }
 
   if (liveProjection.page) return [...mergedById.values()];
-  return [...mergedById.values()].sort((left, right) => (
-    `${right.date}:${right.id}`.localeCompare(`${left.date}:${left.id}`)
-  ));
+  // Same-day Scenes arrive in creation order from the server.
+  return [...mergedById.values()].sort((left, right) => right.date.localeCompare(left.date));
 }
 
 function readMemorySceneTombstones() {

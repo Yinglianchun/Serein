@@ -5,7 +5,7 @@ import json
 import re
 
 from .notebook import read_entry, resolve_entry
-from .store import Store
+from .store import Store, source_order
 
 
 KINDS = {"scene", "event", "narrative", "diary", "darkroom", "upload", "shadow", "dream"}
@@ -141,12 +141,19 @@ class Reader:
                 for r in self.store.conn.execute("SELECT * FROM personal_records WHERE scope='annotation' AND document_id=? AND deleted=0 ORDER BY created_at,key",(target,))]
             result['annotations_scope']='current_personal_notes_not_evidence'
         if with_evidence and not historical:
+            # New bindings may carry no metadata. Their original timestamp lives on the source.
+            rows = self.store.conn.execute("""
+                SELECT b.*,s.source_key,s.content,s.content_sha256,
+                    coalesce(json_extract(b.metadata_json,'$.created_at'),
+                             json_extract(s.metadata_json,'$.created_at')) AS stamp,
+                    coalesce(json_extract(b.metadata_json,'$.message_id'),
+                             json_extract(s.metadata_json,'$.message_id')) AS message_id
+                FROM evidence_bindings b JOIN sources s ON s.id=b.source_id
+                WHERE b.document_id=? AND b.active=1 ORDER BY b.rowid""", (target,))
             result["evidence"] = [{"binding_id": row["id"], "source_id": row["source_id"],
                                    "source_key": row["source_key"], "content": row["content"],
                                    "content_sha256": row["content_sha256"], "metadata": json.loads(row["metadata_json"])}
-                                  for row in self.store.conn.execute(
-                                      "SELECT b.*,s.source_key,s.content,s.content_sha256 FROM evidence_bindings b "
-                                      "JOIN sources s ON s.id=b.source_id WHERE b.document_id=? AND b.active=1 ORDER BY b.id", (target,))]
+                                  for row in sorted(rows, key=lambda r: source_order(r["stamp"], r["message_id"]))]
         return result
 
     def _material_references(self, document):

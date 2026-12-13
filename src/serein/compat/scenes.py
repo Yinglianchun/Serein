@@ -12,6 +12,21 @@ from ..core.writer import Writer
 from .germany.evidence import normalize_evidence_ref
 
 
+# Keep the authored day even for backdated Scenes. Only break same-day ties by creation.
+SCENE_DAY_SQL = """substr(coalesce(nullif(json_extract(r.metadata_json,'$.date'),''),
+    nullif(json_extract(r.metadata_json,'$.event_date'),''),
+    nullif(json_extract(r.metadata_json,'$.created'),''),d.created_at),1,10)"""
+SCENE_TIME_SQL = """coalesce(julianday(json_extract(r.metadata_json,'$.created')),julianday(d.created_at))"""
+SCENE_ORDER_SQL = f" ORDER BY {SCENE_DAY_SQL} DESC, {SCENE_TIME_SQL} DESC, d.id DESC"
+
+
+def ordered_scene_ids(conn, *, active_only=False):
+    state = "d.lifecycle='active'" if active_only else "d.lifecycle!='deleted'"
+    rows = conn.execute("""SELECT d.id FROM documents d JOIN revisions r
+        ON r.document_id=d.id AND r.number=d.revision WHERE d.kind='scene' AND """ + state + SCENE_ORDER_SQL)
+    return [row[0] for row in rows]
+
+
 def initialize_scene_ids(database):
     with Store(database) as store, store.transaction():
         store.conn.execute('CREATE TABLE IF NOT EXISTS scene_evidence_ids(id INTEGER PRIMARY KEY AUTOINCREMENT,binding_id TEXT NOT NULL UNIQUE)')
@@ -150,12 +165,12 @@ class Scenes:
     def handoff(self,limit=500):
         with Reader(self.database) as reader:
             items=[]
-            for row in reader.store.conn.execute("SELECT id FROM documents WHERE kind='scene' AND lifecycle='active'"):
-                obj=reader.read(row[0]);doc=obj['document'];meta=doc['metadata']
+            ids = ordered_scene_ids(reader.store.conn, active_only=True)
+            for key in ids[:limit]:
+                obj=reader.read(key);doc=obj['document'];meta=doc['metadata']
                 refs=[r for r in obj['evidence'] if json.loads(r['source_key'])[0]=='assistant_bridge']
                 at=str(meta.get('date') or meta.get('event_date') or meta.get('created') or doc['created_at'])
                 items.append({'id':doc['id'],'title':doc['title'],'layer':'scene','content':doc['body_md'].strip(),'date':at[:10],'created_at':at,
                     'source_message_ids':list(dict.fromkeys(str(r['metadata'].get('message_id') or json.loads(r['source_key'])[2]) for r in refs)),
                     'source_session_ids':list(dict.fromkeys(str(r['metadata'].get('session_id') or json.loads(r['source_key'])[1]) for r in refs))})
-            items.sort(key=lambda item:(item['created_at'],item['id']),reverse=True)
-            return {'status':'ok','lifecycle':'active_canonical','items':items[:limit],'count':len(items)}
+            return {'status':'ok','lifecycle':'active_canonical','items':items,'count':len(ids)}

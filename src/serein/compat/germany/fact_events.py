@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from ...core.store import source_order
 from .evidence import normalize_evidence_ref
 
 
@@ -1427,7 +1428,7 @@ class FactEventStore:
                            WHERE fact_event_sources.item_id = fact_events.item_id
                        ) AS source_count
                 FROM fact_events{where}
-                ORDER BY local_date DESC, local_start_time DESC, item_id DESC
+                ORDER BY local_date DESC, local_start_time DESC, julianday(source_started_at) DESC, item_id DESC
                 LIMIT ? OFFSET ?
                 """,
                 [*params, safe_limit, safe_offset],
@@ -2051,13 +2052,14 @@ class FactEventStore:
         )
         if include_sources:
             refs = conn.execute(
-                "SELECT * FROM fact_event_sources WHERE item_id=? ORDER BY created_at, id",
+                "SELECT * FROM fact_event_sources WHERE item_id=? ORDER BY id",
                 (str(row["item_id"]),),
             ).fetchall()
             payload["source_refs"] = [
                 {key: ref[key] for key in ref.keys() if key not in {"id", "item_id"}}
                 for ref in refs
             ]
+            payload["source_refs"].sort(key=lambda r: source_order(r["created_at"], r["message_id"]))
             payload["source_count"] = len(payload["source_refs"])
         else:
             payload["source_count"] = int(
