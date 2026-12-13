@@ -194,6 +194,7 @@
   "src/serein/extensions/builtin.py",
   "src/serein/extensions/event_pipeline.py",
   "src/serein/extensions/handoff.py",
+  "src/serein/extensions/import_summary.py",
   "src/serein/extensions/narrative_authoring.py",
   "src/serein/extensions/narrative_tools.py",
   "src/serein/extensions/optional.py",

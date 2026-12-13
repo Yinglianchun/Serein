@@ -28,7 +28,10 @@ def _recover(value):
 def status(database,key):
     with Store(database) as store,store.transaction(immediate=True):
         value=_recover(_get(store,key))
-        if value['status']=='interrupted':_save(store,key,value)
+        if value['status']=='interrupted':
+            if key=='pipeline' and (upload_id:=value.get('arguments',{}).get('upload_id')):
+                _file_note(store,upload_id,'整理中断，请重新点击“仅整理此文件”。')
+            _save(store,key,value)
         return value
 
 
@@ -42,6 +45,7 @@ def read_status(store,key):
 
 def _queue(value,arguments):
     value.pop('followup_arguments',None)
+    if (arguments or {}).get('upload_id'):value.pop('batch_id',None)
     value.update(status='queued',stage='queued',error='',arguments=arguments or {},run_id=uuid4().hex,
                  result=None,updated_at=time.time(),stop_requested=False,completed=0,events=0,
                  job_id='',attempt=0,prompt_chars=0)
@@ -49,14 +53,46 @@ def _queue(value,arguments):
         value.update(entries_per_second=None,eta_seconds=None,remaining=None,sampled_batches=0)
 
 
+def _file_note(store,upload_id,note):
+    store.conn.execute('INSERT OR REPLACE INTO background_state VALUES (?,?)',
+                       ('summary:'+upload_id,encode(note)))
+
+
+def _finish_file(store,value,result):
+    upload_id=value.get('arguments',{}).get('upload_id')
+    if upload_id:
+        note={'awaiting_agent':'等待 Agent 提交结果。','paused':'整理已暂停。','failed':'整理失败，请查看原话整理进度。',
+              'needs_repair':'本文件的批次需要修复。','retained':'本文件有材料已留待后续处理。'}.get(result['status'])
+        _file_note(store,upload_id,note or result.get('note') or '本次整理已结束，请查看原话整理进度。')
+    if value.get('file_queue'):
+        arguments=value['file_queue'].pop(0)
+        followup=value.get('followup_arguments')
+        _queue(value,arguments)
+        if followup is not None:value['followup_arguments']=followup
+        return True
+    return False
+
+
 def enqueue(database,key,arguments=None,*,followup_if_running=False):
     with Store(database) as store,store.transaction(immediate=True):
         value=_recover(_get(store,key))
+        upload_id=(arguments or {}).get('upload_id') if key=='pipeline' else None
         if value['status'] in ('queued','running'):
+            if upload_id:
+                if value.get('arguments')==arguments:return value
+                queue=value.setdefault('file_queue',[])
+                if arguments not in queue:
+                    _file_note(store,upload_id,'仅整理此文件的请求已排队。')
+                    queue.append(arguments)
+                    _save(store,key,value)
+                return {'id':key,'status':'queued','arguments':arguments}
             if followup_if_running and (value['status']=='running' or value.get('arguments')!=arguments):
                 value['followup_arguments']=arguments or {}
                 _save(store,key,value)
             return value
+        if upload_id:
+            _file_note(store,upload_id,'仅整理此文件的请求已排队。')
+            if arguments in value.get('file_queue',[]):value['file_queue'].remove(arguments)
         _queue(value,arguments)
         _save(store,key,value)
         return value
@@ -100,6 +136,9 @@ def recover_image_work(database):
 def pause(database,key):
     with Store(database) as store,store.transaction(immediate=True):
         value=_recover(_get(store,key))
+        if key=='pipeline':
+            for item in value.pop('file_queue',[]):_file_note(store,item['upload_id'],'整理已暂停。')
+            if value['status']=='queued':_finish_file(store,value,{'status':'paused'})
         if value['status']=='queued':value['status']='paused'
         elif value['status']=='running':value['stop_requested']=True
         _save(store,key,value)
@@ -139,6 +178,10 @@ async def execute(database,key,operation,*,queued_id=None):
         if queued_id and (value['status']!='queued' or value.get('run_id')!=queued_id):
             return {'status':'busy','task':value}
         previous=dict(value)
+        if key=='pipeline':
+            if not queued_id:value['arguments']={}
+            if upload_id:=value.get('arguments',{}).get('upload_id'):
+                _file_note(store,upload_id,'正在整理此文件。')
         run_id=queued_id or uuid4().hex
         value.update(status='running',run_id=run_id,lease_until=time.time()+LEASE_SECONDS,error='',
                      stage='starting',stop_requested=False,updated_at=time.time())
@@ -158,6 +201,9 @@ async def execute(database,key,operation,*,queued_id=None):
             value=_get(store,key)
             if value.get('run_id')==run_id and value['status']=='running':
                 followup=value.get('followup_arguments')
+                if key=='pipeline' and _finish_file(store,value,result):
+                    _save(store,key,value)
+                    return result
                 if followup is not None and not value.get('stop_requested') and state in (
                         'current','processed','retained','settled_today','waiting_settlement_window','auto_paused'):
                     _queue(value,followup)
@@ -171,9 +217,18 @@ async def execute(database,key,operation,*,queued_id=None):
         return result
     except asyncio.CancelledError:
         progress(status='interrupted',lease_until=0,error='服务已停止；已完成步骤保留，点击继续可恢复。')
+        if key=='pipeline':status(database,key)
         raise
     except Exception as error:
-        progress(status='failed',lease_until=0,error=failure_reason(error))
+        if key!='pipeline':
+            progress(status='failed',lease_until=0,error=failure_reason(error))
+            raise
+        with Store(database) as store,store.transaction(immediate=True):
+            value=_get(store,key)
+            if value.get('run_id')==run_id:
+                value.update(status='failed',lease_until=0,error=failure_reason(error))
+                _finish_file(store,value,{'status':'failed'})
+                _save(store,key,value)
         raise
     finally:
         beat.cancel();await asyncio.gather(beat,return_exceptions=True)
@@ -220,7 +275,12 @@ async def work(settings,key,arguments):
         # not set this flag. Recheck at most the first held batch per request.
         retry_repair=True;continued_batches=set()
         while True:
-            result=await _advance(settings.database,include_recent=arguments.get('include_recent',True),retry_repair=retry_repair)
+            if upload_id:=arguments.get('upload_id'):
+                from .extensions.import_summary import advance_file
+                result=await advance_file(settings.database,upload_id)
+                if result['status']=='awaiting_agent':result['upload_id']=upload_id
+            else:
+                result=await _advance(settings.database,include_recent=arguments.get('include_recent',True),retry_repair=retry_repair)
             retry_repair=False
             events+=result.get('events',0)
             deferred+=result.get('deferred',0);skipped+=result.get('skipped',0)

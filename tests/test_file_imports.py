@@ -544,7 +544,8 @@ def test_released_import_reports_only_its_own_auto_boundary(settings):
     old=upload('old.json',2)
     client.patch('/v1/settings',json={'pipeline':{'auto_enabled':True}}).raise_for_status()
     assert client.get('/v1/imports').json()['items'][0]['event_boundary_active']
-    assert summarize(old)['status']=='current'
+    protected=summarize(old)
+    assert protected['status']=='current' and '启用边界' in protected['note']
 
     new=upload('extended.json',4)  # first two are duplicates of the protected originals
     task=summarize(new)
@@ -674,3 +675,136 @@ def test_duplicate_only_import_summary_does_not_queue_unrelated_work(settings):
     response=client.post('/v1/imports/'+second['id']+'/summarize',json={})
     assert response.status_code==200 and response.json()['originals']==0
     assert status(settings.database,'pipeline')['status']=='idle'
+
+
+@pytest.fixture
+def summaries(settings):
+    from serein.work_tasks import execute, status, work
+    client=TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'})
+
+    def upload(name,session=None,count=2):
+        data=messages(count)
+        data['id']=session or name
+        for entry in data['messages']:
+            entry['id']=name+entry['id']
+            entry['content']=name+' '+entry['role']
+        item=client.post('/v1/imports/preview',json={'filename':name+'.json','content':json.dumps(data)}).json()
+        task=client.post('/v1/imports/'+item['id']+'/continue').json()
+        asyncio.run(work(settings,'import:'+item['id'],task['arguments']))
+        return item['id']
+
+    def click(identifier):
+        return client.post('/v1/imports/'+identifier+'/summarize').json()['task']
+
+    def run():
+        task=status(settings.database,'pipeline')
+        assert task['status']=='queued'
+        return asyncio.run(execute(settings.database,'pipeline',lambda:work(settings,'pipeline',task['arguments']),
+                                   queued_id=task['run_id']))
+    return client,upload,click,run
+
+
+def test_file_button_leaves_other_repair_for_continue(settings,summaries):
+    from serein.imports import release_imported_originals
+    client,upload,click,run=summaries
+    release_imported_originals(settings.database,upload('foreign'))
+    asyncio.run(advance(settings.database,include_recent=True))
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE pipeline_batches SET status='needs_repair'")
+    click(upload('chosen'))
+    assert router_texts(run())==['chosen user','chosen assistant']
+    client.post('/v1/pipeline/next',json={}).raise_for_status()
+    assert router_texts(run())==['foreign user','foreign assistant']
+
+
+def test_file_button_preserves_order_and_mixed_frozen_batch(settings,summaries):
+    from serein.imports import release_imported_originals
+    client,upload,click,run=summaries
+    release_imported_originals(settings.database,upload('earlier','shared'))
+    later=upload('later','shared')
+    click(later)
+    assert '其他来源' in run()['note']
+    task=asyncio.run(advance(settings.database,include_recent=True))
+    assert len(router_texts(task))==4
+    click(later)
+    assert '冻结批次' in run()['note']
+    assert asyncio.run(advance(settings.database,include_recent=True))['job_id']==task['job_id']
+    click(upload('partial',count=1))
+    assert '没有稳定' in run()['note']
+
+
+def test_file_button_queues_distinct_files_once_while_busy(settings,summaries):
+    from serein.work_tasks import execute, status
+    client,upload,click,run=summaries
+    a,b=upload('first'),upload('second')
+    async def finishing():
+        for item in (a,b,a,b):click(item)
+        return {'status':'current'}
+    asyncio.run(execute(settings.database,'pipeline',finishing))
+    assert [run()['upload_id'],run()['upload_id']]==[a,b]
+    assert status(settings.database,'pipeline')['status']!='queued'
+    assert all('Agent' in item['summary_note'] for item in client.get('/v1/imports').json()['items'])
+
+
+def test_file_button_keeps_previous_event_and_history_out_of_model(settings,summaries,monkeypatch):
+    from serein.extensions import pipeline as p
+    from serein.imports import release_imported_originals
+    from test_public_features import output_for, synthetic_runner
+    client,upload,click,run=summaries
+    release_imported_originals(settings.database,upload('private-old','shared'))
+    assert asyncio.run(advance(settings.database,include_recent=True,runner=synthetic_runner))['events']==1
+    chosen=upload('chosen','shared')
+    seen=[]
+    async def runner(role,request):
+        seen.append((role,request))
+        if role=='event_curator' and not request.get('context_read'):
+            c=request['component']
+            return {'context_request':{'track_id':c['track_ids'][0],'before_message_id':c['messages'][0]['id'],
+                                       'reason':'missing_subject'}}
+        return output_for(role,request)
+    original=p._advance_frozen
+    async def fake(*args,**kwargs):
+        return await original(*args,**{**kwargs,'runner':runner})
+    monkeypatch.setattr(p,'_advance_frozen',fake)
+    click(chosen)
+    result=run()
+    assert result['events']==1
+    assert 'private-old' not in json.dumps(seen)
+    assert any(r.get('context_read') and not r['component']['context_receipt']['read_source_ids']
+               for role,r in seen if role=='event_curator')
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute("SELECT count(*) FROM fact_events WHERE status='active'").fetchone()[0]==2
+
+
+def test_file_agent_submission_can_continue_without_switching_files(settings,summaries):
+    from test_public_features import output_for
+    from serein.imports import release_imported_originals
+    client,upload,click,run=summaries
+    save_settings(settings.database,{'features':{'pipeline_agent':True}})
+    release_imported_originals(settings.database,upload('other'))
+    chosen=upload('chosen')
+    click(chosen)
+    for role in ('track_router','event_curator','event_writer'):
+        run()
+        task=client.get('/v1/pipeline/status').json()['result']
+        assert task['role']==role and task['upload_id']==chosen
+        client.post('/v1/extensions/pipeline_submit',json={'job_id':task['job_id'],
+                    'output':output_for(role,task['request'])}).raise_for_status()
+        click(task['upload_id'])
+    assert run()['events']==1
+    assert router_texts(asyncio.run(advance(settings.database,include_recent=True)))==['other user','other assistant']
+
+
+def test_failing_file_does_not_restart_itself_or_drop_next_request(settings,summaries):
+    from serein.work_tasks import execute, status
+    client,upload,click,run=summaries
+    a,b=upload('first'),upload('second')
+    task=click(a)
+    async def failing():
+        click(b)
+        click(a)
+        raise ValueError('synthetic failure')
+    with pytest.raises(ValueError,match='synthetic failure'):
+        asyncio.run(execute(settings.database,'pipeline',failing,queued_id=task['run_id']))
+    assert run()['upload_id']==b
+    assert status(settings.database,'pipeline')['status']!='queued'

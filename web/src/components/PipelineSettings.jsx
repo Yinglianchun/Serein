@@ -1,7 +1,7 @@
 import {DownloadSimple} from '@phosphor-icons/react';
 import {useEffect,useRef,useState} from 'react';
 import {ConversationImport} from './ConversationImport.jsx';
-import {pipelineReceipt} from '../utils/importProgress.js';
+import {pipelineReceipt,summarizeFile} from '../utils/importProgress.js';
 import {instanceSettings} from '../storage/instanceStore.js';
 import {PendingMaterials,displayPipelineReason} from './PendingMaterials.jsx';
 
@@ -184,7 +184,9 @@ export function PipelineSettings({onOpenSummary,active=true}) {
   }
   async function submit() {
     setBusy(true);
-    try {const saved=await call('submit',{job_id:task.job_id,output:JSON.parse(output)});setTask(null);setOutput('');accept(await call('next',{include_recent:true}));setStatus(saved.status==='host_deferred'?'Curator 再次遗漏原话，所在审阅范围已留待下轮；原话没有跳过。':'结果已校验并保存，后台继续下一步。');}
+    try {const saved=await call('submit',{job_id:task.job_id,output:JSON.parse(output)});setTask(null);setOutput('');
+      accept(task.upload_id?(await summarizeFile(task.upload_id)).task:await call('next',{include_recent:true}));
+      setStatus(saved.status==='host_deferred'?'Curator 再次遗漏原话，所在审阅范围已留待下轮；原话没有跳过。':'结果已校验并保存，后台继续下一步。');}
     catch(error){setStatus(error.message);}finally{setBusy(false);}
   }
   return <section className="settings-group"><div className="settings-group__heading"><h3>原话整理</h3>

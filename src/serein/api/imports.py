@@ -37,7 +37,11 @@ def routes(settings,auth):
                 FROM raw_processing p JOIN raw_events r ON r.id=p.raw_id
                 WHERE p.outcome='auto_boundary' AND upload_id IN (SELECT value FROM json_each(?))
                 GROUP BY upload_id""",(json.dumps(released),))) if released else {}
+            summaries={key:json.loads(note) for key,note in store.conn.execute(
+                "SELECT name,value_json FROM background_state WHERE name IN (SELECT 'summary:'||value FROM json_each(?))",
+                (json.dumps(released),))}
             for entry in entries:
+                entry['summary_note']=summaries.get('summary:'+entry['id'])
                 entry['auto_boundary_originals']=protected.get(entry['id'],0)
                 entry['task']=read_status(store,'import:'+entry['id'])
                 choice=store.conn.execute('SELECT value_json FROM background_state WHERE name=?',('import-choice:'+entry['id'],)).fetchone()
@@ -67,7 +71,7 @@ def routes(settings,auth):
     def summarize_import(identifier:str):
         receipt=release_imported_originals(settings.database,identifier)
         if receipt['originals']:
-            receipt['task']=enqueue(settings.database,'pipeline',{'include_recent':True},followup_if_running=True)
+            receipt['task']=enqueue(settings.database,'pipeline',{'include_recent':True,'upload_id':receipt['upload_id']})
         return receipt
 
     @router.post('/v1/imports/{identifier}/skip-summary')
@@ -112,12 +116,13 @@ def routes(settings,auth):
                 'SELECT sha256,failures,error FROM pipeline_image_failures WHERE failures>=3 ORDER BY updated_at DESC')]
             quiet=value['status']=='completed' and value.get('stage') in ('settled_today','waiting_settlement_window')
             if (value['status']=='idle' or quiet) and store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='pipeline_jobs'").fetchone():
-                row=store.conn.execute("SELECT j.* FROM pipeline_jobs j JOIN pipeline_batches b ON b.id=j.batch_id WHERE b.status='pending' AND j.output_json IS NULL AND json_extract(j.request_json,'$.role')!='event_evidence' ORDER BY j.rowid LIMIT 1").fetchone()
+                row=store.conn.execute("SELECT j.*,json_extract(b.input_json,'$.summary_upload_id') AS summary_upload_id FROM pipeline_jobs j JOIN pipeline_batches b ON b.id=j.batch_id WHERE b.status='pending' AND j.output_json IS NULL AND json_extract(j.request_json,'$.role')!='event_evidence' ORDER BY j.rowid LIMIT 1").fetchone()
                 if row:
                     from ..deployment import task_model, read_settings
                     request=json.loads(row['request_json'])
                     ready=read_settings(settings.database)['pipeline']['execution_mode']=='agent' or not task_model(settings.database,request['role'])
                     task={'status':'awaiting_agent','job_id':row['id'],'role':request['role'],'request':request}
+                    if row['summary_upload_id']:task['upload_id']=row['summary_upload_id']
                     value.update(status='awaiting_agent' if ready else 'interrupted',stage=request['role'],
                         job_id=row['id'],batch_id=row['batch_id'],result=task if ready else None,
                         completed=store.conn.execute("SELECT count(*) FROM pipeline_jobs WHERE batch_id=? AND output_json IS NOT NULL AND json_extract(request_json,'$.role')!='event_evidence'",(row['batch_id'],)).fetchone()[0],

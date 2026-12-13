@@ -16,3 +16,15 @@ export function pipelineReceipt(task) {
   if (task?.status === 'awaiting_agent') return '等待 Agent 领取任务。';
   return '尚未确认排队，请查看当前整理进度。';
 }
+
+export async function requestImport(path='',body) {
+  const response=await fetch('/__serein/imports'+path,{method:body?'POST':'GET',
+    ...(body?{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});
+  const result=await response.json();
+  if(!response.ok)throw new Error(typeof result.detail==='string'?result.detail:'导入服务暂不可用，请检查文件大小和格式后重试。');
+  return result;
+}
+
+export function summarizeFile(id) {
+  return requestImport('/'+encodeURIComponent(id)+'/summarize',{});
+}

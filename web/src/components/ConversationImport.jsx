@@ -1,14 +1,6 @@
 import {ArrowClockwise,FileArrowUp} from '@phosphor-icons/react';
 import {useEffect,useRef,useState} from 'react';
-import {importProgressSummary,pipelineReceipt} from '../utils/importProgress.js';
-
-async function request(path='',body) {
-  const response=await fetch('/__serein/imports'+path,{method:body?'POST':'GET',
-    ...(body?{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});
-  const result=await response.json();
-  if(!response.ok)throw new Error(typeof result.detail==='string'?result.detail:'导入服务暂不可用，请检查文件大小和格式后重试。');
-  return result;
-}
+import {importProgressSummary,pipelineReceipt,requestImport as request,summarizeFile} from '../utils/importProgress.js';
 
 export function ConversationImport({active=true}) {
   const [mode,setMode]=useState('auto'),[tagging,setTagging]=useState(true),[job,setJob]=useState(null);
@@ -69,7 +61,7 @@ export function ConversationImport({active=true}) {
     if(!job || busy || job.format==='operit' || (skip&&!job.event_boundary_active))return;
     setBusy(true);setStatus(skip?'正在保存处理边界…':'正在提交后台摘要任务…');
     try{
-      const receipt=await request('/'+encodeURIComponent(job.id)+(skip?'/skip-summary':'/summarize'),{});
+      const receipt=skip?await request('/'+encodeURIComponent(job.id)+'/skip-summary',{}):await summarizeFile(job.id);
       const message=skip?'已跳过这份文件，原话仍保留。'
         :receipt.originals===0?'这份文件没有可加入的原话，未提交整理任务。'
         :(receipt.released?'这份文件已加入整理池。':'这份文件已在整理池中。')+pipelineReceipt(receipt.task);
@@ -109,10 +101,11 @@ export function ConversationImport({active=true}) {
     {job&&<div className="import-preview">
       <p><strong>{job.filename}</strong> · {job.format==='operit'?'Operit 记忆库':`${job.sessions} 个对话`} · {job.total} 条</p>
       {job.format!=='operit'&&job.status==='completed'&&job.inserted>0&&<p className="import-help">{job.event_boundary_active
-        ?(job.summary_choice==='skip'?'已跳过，原话仍可搜索。':'这份文件已归档，尚未加入整理。')+' 点“摘要”只放行这份文件，从头整理符合条件的原话。“跳过”保留原话。'
+        ?(job.summary_choice==='skip'?'已跳过，原话仍可搜索。':'这份文件已归档，尚未加入整理。')+' 点“仅整理此文件”会放行这份文件，只整理其中符合条件的原话。“跳过”保留原话。'
         :job.auto_boundary_originals>0
-          ?`这份文件已放行，但有 ${job.auto_boundary_originals} 条原话早于自动摘要启用边界，仍受保护。点“继续”不会处理这些原话。下方“恢复”会放行全库启用边界外的旧原话，不限于这份文件。`
-          :'这份文件已加入整理池，可继续后台摘要。'} 后台也可能处理其他已入队的原话，模型调用可能产生费用。</p>}
+          ?`这份文件已放行，但有 ${job.auto_boundary_originals} 条原话早于自动摘要启用边界，仍受保护。仅整理此文件不会解除保护。下方“恢复”会放行全库启用边界外的旧原话，不限于这份文件。`
+          :'这份文件已放行。'} 本次不会整理其他文件。定时整理和全库“继续”仍独立运行。模型调用可能产生费用。</p>}
+      {job.summary_note&&<p className="import-help" aria-live="polite">{job.summary_note}</p>}
       {job.warnings.map((message,index)=><p key={index} className="import-help">{message}</p>)}
       <details><summary>查看内容预览</summary>{job.preview.map((item,index)=><blockquote key={index}>
         <strong>{item.title || (item.role==='user'?'用户':'AI')}</strong><p>{item.text}</p></blockquote>)}</details>
@@ -128,7 +121,7 @@ export function ConversationImport({active=true}) {
       <div className="settings-actions">{job.status!=='completed'&&<button type="button" disabled={busy||running} onClick={run} aria-label={job.processed?'继续导入':'开始导入'}>{job.processed?'继续':'导入'}</button>}
         {running&&<button type="button" onClick={pause}>暂停</button>}
         {job.status==='completed'&&job.format!=='operit'&&job.inserted>0&&
-          <><button type="button" disabled={busy} onClick={()=>includeInEvents()} aria-label={job.event_boundary_active?'立即从头摘要（后台）':'继续后台摘要'}>{job.event_boundary_active?'摘要':'继续'}</button>
+          <><button type="button" disabled={busy} onClick={()=>includeInEvents()}>仅整理此文件</button>
           <button type="button" disabled={busy||!job.event_boundary_active||job.summary_choice==='skip'} onClick={()=>includeInEvents(true)} aria-label="跳过这份文件，保留原话" title="跳过这份文件，保留原话">跳过</button></>}</div>
     </div>}
     {Object.keys(tags).length>0&&<p className="import-help">记忆打标：等待 {tags.pending||0} · 完成 {tags.done||0} · 失败 {tags.failed||0} · 因编辑跳过 {tags.stale||0}
