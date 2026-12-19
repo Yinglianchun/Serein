@@ -110,3 +110,64 @@ def test_permanent_or_uncoded_storage_errors_propagate(settings, monkeypatch, lo
     with pytest.raises(sqlite3.OperationalError) as caught:
         asyncio.run(loop.run(argument))
     assert caught.value is error
+
+
+@pytest.mark.parametrize('code', [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED_SHAREDCACHE])
+def test_one_busy_heartbeat_does_not_let_another_worker_claim_the_router(settings, monkeypatch, code):
+    from test_public_features import ingest, output_for
+
+    db = settings.database
+    ingest(settings)
+    now = 1000
+    ticks = asyncio.Queue()
+    sleep = asyncio.sleep
+    progress = work_tasks.progress
+    failed = False
+
+    async def wait_tick(delay):
+        if delay == 10:
+            await ticks.get()
+        else:
+            await sleep(delay)
+
+    def contend_once(**fields):
+        nonlocal failed
+        if 'lease_until' in fields and not failed:
+            failed = True
+            raise storage_error(code)
+        progress(**fields)
+
+    monkeypatch.setattr(work_tasks, 'time', SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(asyncio, 'sleep', wait_tick)
+    monkeypatch.setattr(work_tasks, 'progress', contend_once)
+
+    async def check():
+        nonlocal now
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def runner(role, request):
+            calls.append(role)
+            if role == 'track_router' and not started.is_set():
+                started.set()
+                await release.wait()
+            return output_for(role, request)
+
+        first = asyncio.create_task(pipeline.advance(db, include_recent=True, runner=runner))
+        try:
+            await asyncio.wait_for(started.wait(), 10)
+            # Pass the initial lease deadline while the model is still in flight.
+            for _ in range(6):
+                now += 10
+                ticks.put_nowait(None)
+                await sleep(0)
+            now += 1
+            assert failed
+            assert work_tasks.status(db, 'pipeline')['status'] == 'running'
+            assert (await pipeline.advance(db, include_recent=True, runner=runner))['status'] == 'busy'
+        finally:
+            release.set()
+            result = await first
+        assert result['events'] == 1 and calls.count('track_router') == 1
+
+    asyncio.run(check())

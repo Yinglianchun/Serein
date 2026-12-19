@@ -197,7 +197,11 @@ async def execute(database,key,operation,*,queued_id=None,scheduled=False):
     async def heartbeat():
         while True:
             await asyncio.sleep(10)
-            progress(lease_until=time.time()+LEASE_SECONDS)
+            try:
+                progress(lease_until=time.time()+LEASE_SECONDS)
+            except sqlite3.Error as error:
+                if not is_sqlite_busy(error):raise
+                # Retry only renewal on the next beat. progress rechecks run_id and status.
     beat=asyncio.create_task(heartbeat())
     try:
         result=await operation()
