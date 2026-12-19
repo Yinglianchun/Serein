@@ -1693,7 +1693,6 @@ def authoritative_skips(component,source_ids):
 
 
 def settle(database,batch,data,routed,plans):
-    with Store(database,read_only=True) as store:pending_materials.assert_targets_available(store.conn,batch['id'],plans)
     arc_linking_enabled=bool(read_settings(database)['assignments'].get('arc_linker'))
     if arc_linking_enabled:
         from ..arc_linking import initialize as initialize_arc_linking
@@ -1777,6 +1776,7 @@ def settle(database,batch,data,routed,plans):
     encoded_result=encode(result)
     def finish(conn):
         from .pipeline_recovery import record_routes
+        pending_materials.assert_targets_available(conn,batch['id'],plans)
         record_routes(conn,batch['id'],assignments,preserve_existing=bool(routed.get('recovered_route_sources')))
         for item,detail in zip(items,details):
             key=conn.execute('SELECT item_id FROM fact_events WHERE origin_id=?',(item['origin_id'],)).fetchone()[0]
