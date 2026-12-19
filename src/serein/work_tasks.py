@@ -87,11 +87,12 @@ def enqueue(database,key,arguments=None,*,followup_if_running=False):
                     queue.append(arguments)
                     _save(store,key,value)
                 return {'id':key,'status':'queued','arguments':arguments}
-            # A scheduled tick can finish after routing alone. It cannot
-            # satisfy Continue, unlike an already queued/running manual pass.
-            during_tick=(key=='pipeline' and value['status']=='running' and
-                         value.get('arguments')=={'scheduled':True} and arguments=={'include_recent':True})
-            if during_tick or (followup_if_running and (value['status']=='running' or value.get('arguments')!=arguments)):
+            # Neither a scheduled tick nor a file-only pass covers an explicit
+            # Continue. Keep one request behind the file queue, without widening it.
+            active=value.get('arguments') or {}
+            needs_continue=(key=='pipeline' and arguments=={'include_recent':True} and
+                            (active.get('upload_id') or (value['status']=='running' and active=={'scheduled':True})))
+            if needs_continue or (followup_if_running and (value['status']=='running' or value.get('arguments')!=arguments)):
                 value['followup_arguments']=arguments or {}
                 _save(store,key,value)
             return value

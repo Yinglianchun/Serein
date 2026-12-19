@@ -746,6 +746,43 @@ def test_file_button_queues_distinct_files_once_while_busy(settings,summaries):
     assert all('Agent' in item['summary_note'] for item in client.get('/v1/imports').json()['items'])
 
 
+@pytest.mark.parametrize('when',['queued','running'])
+def test_continue_behind_file_summaries_runs_once_after_both_files(settings,summaries,monkeypatch,when):
+    from serein import work_tasks
+    from serein.extensions import pipeline as p
+    from test_public_features import ingest, output_for
+    client,upload,click,run=summaries
+    save_settings(settings.database,{'pipeline':{'auto_enabled':False}})
+    ingest(settings)
+    first,second,archived=upload('first'),upload('second'),upload('archived')
+    click(first);click(second)
+
+    def request_continue():
+        for _ in range(2):
+            client.post('/v1/pipeline/next',json={'include_recent':True}).raise_for_status()
+
+    routers=[]
+    async def runner(role,request):
+        if role=='track_router':
+            routers.append([m['content'] for m in request['messages']])
+            if when=='running' and len(routers)==1:request_continue()
+        return output_for(role,request)
+    original=p._advance_frozen
+    async def fake(*args,**kwargs):
+        return await original(*args,**{**kwargs,'runner':runner})
+    monkeypatch.setattr(p,'_advance_frozen',fake)
+    if when=='queued':request_continue()
+    assert run()['events']==1
+    assert run()['events']==1
+    assert routers==[['first user','first assistant'],['second user','second assistant']]
+    assert run()['events']==1
+    assert len(routers)==3
+    assert work_tasks.status(settings.database,'pipeline')['status']=='completed'
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==6
+        assert store.conn.execute('SELECT released FROM pipeline_import_boundaries WHERE upload_id=?',(archived,)).fetchone()[0]==0
+
+
 def test_file_button_keeps_previous_event_and_history_out_of_model(settings,summaries,monkeypatch):
     from serein.extensions import pipeline as p
     from serein.imports import release_imported_originals
