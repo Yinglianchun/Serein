@@ -2281,7 +2281,7 @@ async def scheduled_advance(database):
     if not read_settings(database)['pipeline']['auto_enabled']:
         return {'status':'auto_paused'}
     from ..work_tasks import execute
-    return await execute(database,'pipeline',lambda:_scheduled_advance(database))
+    return await execute(database,'pipeline',lambda:_scheduled_advance(database),scheduled=True)
 
 
 async def _scheduled_advance(database):

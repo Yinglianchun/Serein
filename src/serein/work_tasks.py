@@ -86,7 +86,11 @@ def enqueue(database,key,arguments=None,*,followup_if_running=False):
                     queue.append(arguments)
                     _save(store,key,value)
                 return {'id':key,'status':'queued','arguments':arguments}
-            if followup_if_running and (value['status']=='running' or value.get('arguments')!=arguments):
+            # A scheduled tick can finish after routing alone. It cannot
+            # satisfy Continue, unlike an already queued/running manual pass.
+            during_tick=(key=='pipeline' and value['status']=='running' and
+                         value.get('arguments')=={'scheduled':True} and arguments=={'include_recent':True})
+            if during_tick or (followup_if_running and (value['status']=='running' or value.get('arguments')!=arguments)):
                 value['followup_arguments']=arguments or {}
                 _save(store,key,value)
             return value
@@ -168,7 +172,7 @@ def failure_reason(error):
     return f'任务未完成（{type(error).__name__}）；已完成的步骤保留。'
 
 
-async def execute(database,key,operation,*,queued_id=None):
+async def execute(database,key,operation,*,queued_id=None,scheduled=False):
     with Store(database) as store,store.transaction(immediate=True):
         value=_recover(_get(store,key))
         if queued_id and value.get('next_attempt_at', 0) > time.time():
@@ -177,9 +181,11 @@ async def execute(database,key,operation,*,queued_id=None):
             return {'status':'busy','task':value}
         if queued_id and (value['status']!='queued' or value.get('run_id')!=queued_id):
             return {'status':'busy','task':value}
+        # Never inherit another lease's request after interruption or restart.
+        if key=='pipeline' and not queued_id:value.pop('followup_arguments',None)
         previous=dict(value)
         if key=='pipeline':
-            if not queued_id:value['arguments']={}
+            if not queued_id:value['arguments']={'scheduled':True} if scheduled else {}
             if upload_id:=value.get('arguments',{}).get('upload_id'):
                 _file_note(store,upload_id,'正在整理此文件。')
         run_id=queued_id or uuid4().hex
@@ -200,14 +206,16 @@ async def execute(database,key,operation,*,queued_id=None):
         with Store(database) as store,store.transaction(immediate=True):
             value=_get(store,key)
             if value.get('run_id')==run_id and value['status']=='running':
-                followup=value.get('followup_arguments')
+                if value.get('stop_requested') or state not in (
+                        'current','processed','retained','settled_today','waiting_settlement_window','auto_paused'):
+                    value.pop('followup_arguments',None)
                 if key=='pipeline' and _finish_file(store,value,result):
                     _save(store,key,value)
                     return result
-                if followup is not None and not value.get('stop_requested') and state in (
-                        'current','processed','retained','settled_today','waiting_settlement_window','auto_paused'):
+                followup=value.pop('followup_arguments',None)
+                if followup is not None:
                     _queue(value,followup)
-                elif followup is None and state in ('current','settled_today','waiting_settlement_window','auto_paused') and previous['status'] not in ('queued','running'):
+                elif state in ('current','settled_today','waiting_settlement_window','auto_paused') and previous['status'] not in ('queued','running'):
                     value=previous
                 else:
                     value.update(result=result,status=state if state in ('awaiting_agent','paused','needs_repair','blocked','retry_wait') else 'completed',
@@ -227,6 +235,7 @@ async def execute(database,key,operation,*,queued_id=None):
             value=_get(store,key)
             if value.get('run_id')==run_id:
                 value.update(status='failed',lease_until=0,error=failure_reason(error))
+                value.pop('followup_arguments',None)
                 _finish_file(store,value,{'status':'failed'})
                 _save(store,key,value)
         raise

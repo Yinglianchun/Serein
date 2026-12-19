@@ -7,6 +7,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 from test_public_features import settings, output_for, synthetic_runner, ingest
+from serein import work_tasks
 from serein.compat.raw_archive import raw_archive
 from serein.core.store import Store, encode
 from serein.deployment import save_settings
@@ -56,6 +57,60 @@ def api(settings,monkeypatch,callback):
         return {'choices':[{'message':{'content':result if isinstance(result,str) else encode(result)}}]}
     monkeypatch.setattr('serein.model_runtime.complete',complete)
     return calls
+
+
+def test_continue_during_scheduled_routing_runs_once_after_the_pass(settings,monkeypatch):
+    db=settings.database
+    Clock.value=Clock.value.replace(hour=2,minute=30)
+    seed(settings,start=Clock.value.replace(hour=1,minute=0),count=5)
+    client=TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'})
+    clicks=[]
+    def respond(request):
+        # Click twice during both the automatic and the manual pass.
+        if request['role'] in ('track_router','event_curator'):
+            for _ in range(2):
+                response=client.post('/v1/pipeline/next',json={'include_recent':True})
+                clicks.append((response.status_code,response.json()['status']))
+        return output_for(request['role'],request)
+    calls=api(settings,monkeypatch,respond)
+    assert asyncio.run(p.scheduled_advance(db))['status']=='waiting_settlement_window'
+    assert clicks==[(200,'running')]*2
+    task,=work_tasks.poll_work(db)
+    assert task['arguments']=={'include_recent':True}
+    def run():
+        return asyncio.run(work_tasks.execute(db,'pipeline',
+            lambda:work_tasks.work(settings,'pipeline',task['arguments']),queued_id=task['run_id']))
+    assert run()['events']==1
+    assert len(clicks)>=4
+    before=len(calls)
+    assert run()['status']=='busy'
+    assert not work_tasks.poll_work(db) and len(calls)==before
+    with Store(db,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0]==1
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==10
+
+
+@pytest.mark.parametrize('terminal',['blocked','needs_repair','error','cancel','pause'])
+def test_followup_cannot_leak_from_stopped_pass_to_later_tick(settings,terminal):
+    db=settings.database
+    async def stopped():
+        work_tasks.enqueue(db,'pipeline',{'include_recent':True},followup_if_running=True)
+        if terminal=='error':raise ValueError('synthetic failure')
+        if terminal=='cancel':raise asyncio.CancelledError
+        if terminal=='pause':
+            work_tasks.pause(db,'pipeline')
+            return {'status':'current'}
+        return {'status':terminal}
+    if terminal in ('error','cancel'):
+        with pytest.raises(ValueError if terminal=='error' else asyncio.CancelledError):
+            asyncio.run(work_tasks.execute(db,'pipeline',stopped))
+    else:
+        asyncio.run(work_tasks.execute(db,'pipeline',stopped))
+    assert not work_tasks.poll_work(db)
+    async def quiet():
+        return {'status':'settled_today'}
+    asyncio.run(work_tasks.execute(db,'pipeline',quiet))
+    assert not work_tasks.poll_work(db)
 
 
 def test_0300_producer_and_settlement_share_whole_envelopes(settings,monkeypatch):
