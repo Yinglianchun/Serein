@@ -96,6 +96,8 @@ Event Writer 可在“自动摘要管理”中设置首轮并发数 1–8，默�
 
 ## 材料和保护
 
+同一 Track 的相邻 Event 必须提供双方的边界证据，即使中间夹着其他 Track 的 Event。联合审阅时，输出中相邻的跨线 Event 也要提供边界证据。仅当两条线通过第三条线间接相连、各自只有一条实质主线且没有共享来源时，才可省略这对证据。主动提供的引文仍会校验。
+
 按单条原始消息归线，每条恰好一个主 Track。完整问答只用于传输分批和判断未完成尾部，不强制同一轮所有消息归同一线。Curator 的 stable unit 是单条消息，消息本身不可拆。原文覆盖、Router 声明的 bridge 和已有 Event 保护都由程序校验。bridge 只允许对应的直接 unit 进入两条 Track corridor，不能借此读取或合并另一条 Track 的其他历史与 base Event。受保护提案只在当前 corridor 内按实际共享 unit 传播暂缓；独立提案继续处理。原本非法的重复归属不会因保护触发而通过校验。
 
 联合审阅中，Router 的 bridge 只提供共同审阅范围，不由程序自动补成另一侧 Event 的来源。若两侧都形成 Event，Curator 须显式选择完整 bridge unit；仅共享对象或背景而不归入某侧时，`decision_review.bridge_exclusions` 记录被排除的 Track、理由和 bridge 内逐字证据。实际回应、拒绝、纠正或收尾应保留在对应 Event。单条消息同时含重要决定与无关提醒时，逐条材料取舍用 `mixed` 和逐字 `omit_quotes` 标出旁支，不因保留整条来源就把旁支写入正文。
