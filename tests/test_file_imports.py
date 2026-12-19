@@ -746,6 +746,43 @@ def test_file_button_queues_distinct_files_once_while_busy(settings,summaries):
     assert all('Agent' in item['summary_note'] for item in client.get('/v1/imports').json()['items'])
 
 
+@pytest.mark.parametrize('when',['queued','running'])
+def test_continue_behind_file_summaries_runs_once_after_both_files(settings,summaries,monkeypatch,when):
+    from serein import work_tasks
+    from serein.extensions import pipeline as p
+    from test_public_features import ingest, output_for
+    client,upload,click,run=summaries
+    save_settings(settings.database,{'pipeline':{'auto_enabled':False}})
+    ingest(settings)
+    first,second,archived=upload('first'),upload('second'),upload('archived')
+    click(first);click(second)
+
+    def request_continue():
+        for _ in range(2):
+            client.post('/v1/pipeline/next',json={'include_recent':True}).raise_for_status()
+
+    routers=[]
+    async def runner(role,request):
+        if role=='track_router':
+            routers.append([m['content'] for m in request['messages']])
+            if when=='running' and len(routers)==1:request_continue()
+        return output_for(role,request)
+    original=p._advance_frozen
+    async def fake(*args,**kwargs):
+        return await original(*args,**{**kwargs,'runner':runner})
+    monkeypatch.setattr(p,'_advance_frozen',fake)
+    if when=='queued':request_continue()
+    assert run()['events']==1
+    assert run()['events']==1
+    assert routers==[['first user','first assistant'],['second user','second assistant']]
+    assert run()['events']==1
+    assert len(routers)==3
+    assert work_tasks.status(settings.database,'pipeline')['status']=='completed'
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==6
+        assert store.conn.execute('SELECT released FROM pipeline_import_boundaries WHERE upload_id=?',(archived,)).fetchone()[0]==0
+
+
 def test_file_button_keeps_previous_event_and_history_out_of_model(settings,summaries,monkeypatch):
     from serein.extensions import pipeline as p
     from serein.imports import release_imported_originals
@@ -793,6 +830,71 @@ def test_file_agent_submission_can_continue_without_switching_files(settings,sum
         click(task['upload_id'])
     assert run()['events']==1
     assert router_texts(asyncio.run(advance(settings.database,include_recent=True)))==['other user','other assistant']
+
+
+@pytest.mark.parametrize('stop',['shutdown','expired','pause'])
+def test_restart_only_picks_up_the_unclaimed_file(settings,summaries,monkeypatch,stop):
+    from types import SimpleNamespace
+    from serein import work_tasks as tasks
+    from serein.extensions import pipeline as p
+    from test_public_features import output_for
+    client,upload,click,run=summaries
+    db=settings.database
+    save_settings(db,{'pipeline':{'auto_enabled':False}})
+    a,b=upload('first'),upload('second')
+    task=click(a)
+    click(b);click(b)
+    now=1000
+    monkeypatch.setattr(tasks,'time',SimpleNamespace(time=lambda:now))
+    started=asyncio.Event()
+    routers=[]
+
+    async def runner(role,request):
+        if role=='track_router':
+            routers.append(request['messages'][0]['content'])
+            if len(routers)==1:
+                started.set()
+                await asyncio.Future()
+        return output_for(role,request)
+    original=p._advance_frozen
+    async def fake(*args,**kwargs):
+        return await original(*args,**{**kwargs,'runner':runner})
+    monkeypatch.setattr(p,'_advance_frozen',fake)
+
+    def poll():
+        return [item for item in tasks.poll_work(db) if item['id']=='pipeline']
+
+    async def interrupt():
+        nonlocal now
+        worker=asyncio.create_task(tasks.execute(db,'pipeline',
+            lambda:tasks.work(settings,'pipeline',task['arguments']),queued_id=task['run_id']))
+        try:
+            await asyncio.wait_for(started.wait(),10)
+            assert not poll()  # A live lease still owns the queue.
+            client.post('/v1/pipeline/next',json={'include_recent':True}).raise_for_status()
+            if stop=='pause':tasks.pause(db,'pipeline')
+            if stop=='expired':
+                now+=tasks.LEASE_SECONDS+1
+                return poll()  # A new worker arrives before the old task unwinds.
+        finally:
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):await worker
+        return poll()
+
+    waiting=asyncio.run(interrupt())
+    if stop=='pause':
+        assert not waiting and not poll()
+        return
+    next_task,=waiting
+    assert next_task['arguments']['upload_id']==b
+    assert poll()[0]['run_id']==next_task['run_id']
+    assert run()['events']==1
+    assert routers==['first user','second user']
+    assert not poll()  # Never replay the interrupted request or its global follow-up.
+    with Store(db,read_only=True) as store:
+        rows=store.conn.execute("""SELECT json_extract(r.metadata_json,'$.import_upload_id')
+            FROM raw_events r JOIN raw_processing x ON x.raw_id=r.id""")
+        assert [row[0] for row in rows]==[b,b]
 
 
 def test_failing_file_does_not_restart_itself_or_drop_next_request(settings,summaries):
