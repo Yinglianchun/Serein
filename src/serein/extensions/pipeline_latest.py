@@ -107,8 +107,10 @@ def _curator_unknown_base_error(value, event, event_index, base_index, base_look
 
 
 class CuratorCoverageError(ValueError):
-    def __init__(self, missing_source_ids: list[int], *, component=None, accounted_source_count=None):
+    def __init__(self, missing_source_ids: list[int], *, component=None, accounted_source_count=None,
+                 selected_base_ids=()):
         self.missing_source_ids = missing_source_ids
+        self.selected_base_ids = sorted(selected_base_ids)
         self.missing_unit_roots = []
         self.unmapped_source_ids = []
         message = ('Track Curator accounting must exact-cover stable primary routing: '
@@ -876,8 +878,11 @@ def _normalize_expanded_event_curator_output(output: dict[str, Any], component: 
         missing = stable_ids - accounted
         pipeline_pending.check_adoption(component, {'events': events, 'skip_source_message_ids': skip,
                                                    'defer_source_message_ids': defer}, missing=missing)
+        # Keep only host-resolved dependency IDs, never an incomplete decision.
         raise CuratorCoverageError(sorted(missing), component=component,
-                                   accounted_source_count=len(accounted))
+                                   accounted_source_count=len(accounted),
+                                   selected_base_ids=selected_predecessors |
+                                   {base for row in hard_skips for base in row['active_base_event_ids']})
     for track_id, event_policy in event_policy_by_track.items():
         if event_policy != 'rolling_engineering':
             continue

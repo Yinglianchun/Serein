@@ -71,7 +71,7 @@ def retain(conn, batch, data, source_ids, reason, *, publish_routes=True):
         (batch['id'],batch['scope'],kind,encode(ids),str(reason)[:1000],now()))
 
 
-def park(database,batch,error,*,group_local_failure=False):
+def park(database,batch,error,*,group_local_failure=False,omission_pause=None):
     from . import pipeline as p
     with Store(database) as store,store.transaction(immediate=True):
         row=store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?',(batch['id'],)).fetchone()
@@ -79,7 +79,7 @@ def park(database,batch,error,*,group_local_failure=False):
         ids=[m['id'] for m in data.get('messages',data.get('routing_messages',[]))
              if not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=?',(m['id'],)).fetchone()]
         retain(store.conn,dict(row),data,ids,error)
-        previous=json.loads(row['result_json'] or '{}')
+        previous=omission_pause or json.loads(row['result_json'] or '{}')
         result={key:previous[key] for key in ('job_id','failures') if key in previous}
         result.update({'status':'retained','batch_id':batch['id'],'reason':str(error)[:1000],
                 'group_local_failure':group_local_failure,
@@ -366,6 +366,9 @@ def _reserved_targets(conn,batch_id):
     return {r[0] for r in conn.execute("""
         SELECT base.value FROM pipeline_jobs j,json_each(j.output_json,'$.events') event,
             json_each(event.value,'$.base_event_ids') base
+        WHERE j.batch_id=:batch AND j.role LIKE 'event_curator:%'
+        UNION
+        SELECT base.value FROM pipeline_jobs j,json_each(j.output_json,'$._host_curator_omission.base_event_ids') base
         WHERE j.batch_id=:batch AND j.role LIKE 'event_curator:%'
         UNION
         SELECT base.value FROM pipeline_jobs j,json_each(j.request_json,'$.event.base_event_ids') base
