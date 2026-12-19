@@ -1,10 +1,11 @@
 """Persisted foreground-requested work, leased across HTTP/MCP processes."""
 import asyncio
 import json
+import sqlite3
 import time
 from contextvars import ContextVar
 from uuid import uuid4
-from .core.store import Store, encode
+from .core.store import Store, encode, is_sqlite_busy
 
 ACTIVE=ContextVar('serein_work',default=None)
 LEASE_SECONDS=60
@@ -350,7 +351,13 @@ def poll_work(database):
 async def run(settings):
     """Queued work survives page navigation; stale running work is explicitly resumable."""
     while True:
-        queued = await asyncio.to_thread(poll_work, settings.database)
+        try:
+            queued = await asyncio.to_thread(poll_work, settings.database)
+        except sqlite3.Error as error:
+            if not is_sqlite_busy(error):
+                raise
+            # No lease claimed yet. Wait for the normal poll before reading again.
+            queued = ()
         for value in queued:
             if value.get('next_attempt_at', 0) > time.time():
                 continue

@@ -1,8 +1,12 @@
 """Run the model-selected jobs and the model-free Arc revision check."""
 import asyncio
 import logging
+import sqlite3
 from .deployment import read_settings, configured_models
-from .core.store import encode
+from .core.store import encode, is_sqlite_busy
+
+
+SETTINGS_POLL_SECONDS = 5
 
 
 async def run(application):
@@ -19,7 +23,14 @@ async def run(application):
     settings=application.settings
     try:
         while True:
-            config=read_settings(settings.database)
+            try:
+                config=read_settings(settings.database)
+            except sqlite3.Error as error:
+                if not is_sqlite_busy(error):
+                    raise
+                # Keep the current children until another settings snapshot is available.
+                await asyncio.sleep(SETTINGS_POLL_SECONDS)
+                continue
             for feature in ('relations','dreams','narrative_revision','event_pipeline','operit_tagging','arc_linker'):
                 if feature in application.enabled_extensions or (feature == 'narrative_revision' and
                         'narrative_scout' in application.enabled_extensions):continue
@@ -51,7 +62,7 @@ async def run(application):
                         running[feature]=(signature,asyncio.create_task(coroutine,name='configured:'+feature))
                     except Exception:
                         logging.getLogger(__name__).exception('Configured task could not start: %s',feature)
-            await asyncio.sleep(5)
+            await asyncio.sleep(SETTINGS_POLL_SECONDS)
     finally:
         for _,task in running.values():task.cancel()
         await asyncio.gather(*(task for _,task in running.values()),return_exceptions=True)

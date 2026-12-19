@@ -14,6 +14,12 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def is_sqlite_busy(error: sqlite3.Error) -> bool:
+    """Extended SQLite result codes keep the primary code in the low byte."""
+    code = getattr(error, "sqlite_errorcode", None)
+    return isinstance(code, int) and (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 def _source_time(created_at):
     """Naive source timestamps are UTC, as in the Event reader."""
     try:
