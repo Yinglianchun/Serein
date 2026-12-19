@@ -208,7 +208,16 @@ export function PipelineSettings({onOpenSummary,active=true}) {
       {work.result?.note&&<p>{work.result.note}</p>}
       {work.result?.pending>0&&<p>本批仍有 {work.result.pending} 条原话等待后续处理。</p>}
       {work.result?.deferred>0&&<p>暂缓 {work.result.deferred} 条原话；其中 {work.result.protected_deferrals?.length||0} 条事件提案涉及已有内容保护。可对照原话与已有事件人工处理。</p>}
-      {curatorOmissions.map((item,index)=><p key={index} className="import-error">Curator {item.reason==='curator_omission_dependency'?'所在范围与漏项共享原话，已一起留待下轮':'未说明原话去向，已将所在审阅范围留待下轮'}：{item.missing_source_message_ids.join('、')}。本轮没有将这些原话标为跳过。</p>)}
+      {curatorOmissions.map((item,index)=>{
+        const shared=item.reason==='curator_omission_dependency';
+        const ids=item.missing_source_message_ids||[];
+        const count=item.deferred_source_message_ids?.length;
+        return <p key={index} className="import-error">
+          {shared?'连带暂缓：本组和切分漏项的分组共用了原话，不能单独结算。':'切分暂缓：模型没交代这些原话该收录、排除还是暂缓，程序不能把漏填当成排除。'}
+          {ids.length>0&&<>原话编号：{ids.join('、')}。</>}
+          {count>0&&<>本组暂缓 {count} 条原话。</>}原话保留，未标为跳过。
+        </p>;
+      })}
       {candidateOverflows.map(item=><p key={item.track_id} className="import-error">Track <code>{item.track_id}</code> 有 {item.eligible_active_leaf_count} 条 active Event leaves，超过上限 {item.limit}；本批未调用 Curator 或 Writer。请先归档误归线或不再需要的 Event，或人工安全合并相关 leaves。</p>)}
       {work.result?.skipped>0&&<p>本批跳过 {work.result.skipped} 条原话，原始记录仍保留。</p>}
       {work.result?.missing_images?.length>0&&<p>已跳过 {work.result.missing_images.length} 个缺失的图片附件；原话文字保留，未猜补图片内容。</p>}

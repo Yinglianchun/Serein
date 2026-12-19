@@ -19,7 +19,10 @@ globalThis.fetch=async(url,options={})=>{
  let data;
  if(url==='/__serein/settings')data={identity:{user_name:'User',ai_name:'AI'},features:{},pipeline:{auto_enabled:true}};
  else if(url==='/__serein/imports')data={items:[],tagging:{}};
- else if(url==='/__serein/pipeline/status')data={status:'blocked',stage:'blocked',blocked_scopes:holds,paused_batches:[],result:{status:'blocked'}};
+ else if(url==='/__serein/pipeline/status')data={status:'blocked',stage:'blocked',blocked_scopes:holds,paused_batches:[],result:{status:'blocked',curator_omission_deferrals:[
+   {reason:'curator_omitted',missing_source_message_ids:[10],deferred_source_message_ids:[10,11,12]},
+   {reason:'curator_omission_dependency',missing_source_message_ids:[10],deferred_source_message_ids:[10,13]},
+ ]}};
  else if(url==='/__serein/pipeline/progress'){progressRequests++;data=progressReport;}
  else if(url==='/__serein/pipeline/rebuild'){mutations.push(JSON.parse(options.body));data={status:'rebuilt'};}
  else if(url==='/__serein/pipeline/next')data={status:'queued'};
@@ -37,6 +40,10 @@ try{
  assert.match(document.body.textContent,/下次重试/);assert.match(document.body.textContent,/其他聊天可继续/);
  assert.match(document.body.textContent,/当日尚未全部结算/);assert.equal(mutations.length,0);
  assert.match(document.body.textContent,/route:repair/);
+ const omissionNotices=[...document.querySelectorAll('.import-error')].filter(p=>p.textContent.includes('原话编号：10'));
+ assert.equal(omissionNotices.length,2);
+ assert.match(omissionNotices[0].textContent,/没交代这些原话.*本组暂缓 3 条原话.*未标为跳过/);
+ assert.match(omissionNotices[1].textContent,/共用了原话，不能单独结算.*本组暂缓 2 条原话/);
  assert.equal(progressRequests,0,'progress is fetched only on request');
  const progressButton=[...document.querySelectorAll('button')].find(b=>b.getAttribute('aria-label')==='查看 Event 整理进度与预计时间');
  await act(async()=>{progressButton.click();await wait();});

@@ -358,12 +358,12 @@ def test_resume_requires_all_frozen_originals_before_copying_jobs(settings,chang
         assert store.conn.execute('SELECT status FROM pipeline_pending_materials').fetchone()[0]=='open'
 
 
-def adopting(*,background=False,writer_fails=False):
+def adopting(*,background=False,writer_fails=False,pending_plan=1):
     async def run(role,request):
         if role=='event_curator':
             component=request['component']
             if not request.get('context_read'):
-                assert 'Book club plan 1' not in request['prompt']
+                assert f'Book club plan {pending_plan}' not in request['prompt']
                 return {'context_request':{'pending_material_id':component['pending_materials'][0]['pending_material_id'],'reason':'continue_pending'}}
             output=output_for(role,request)
             if not background:
@@ -373,6 +373,186 @@ def adopting(*,background=False,writer_fails=False):
         if role=='event_writer' and writer_fails:return {'evidence_sufficient':False,'self_review':{}}
         return output_for(role,request)
     return run
+
+
+def same_target_pending(settings):
+    ingest(settings)
+    assert asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))['events']==1
+    ingest(settings,2)
+    assert asyncio.run(p.advance(settings.database,include_recent=True,runner=insufficient))['pending']==2
+    ingest(settings,3)
+    blocked=asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))
+    with Store(settings.database,read_only=True) as store:
+        later,earlier=pending.entries(store.conn)
+    assert blocked['status']=='retained' and str(earlier['id']) in blocked['reason']
+    return earlier,later
+
+
+@pytest.mark.parametrize('upgrade',[False,True])
+def test_same_event_pending_resume_then_replan_on_current_leaf(settings,monkeypatch,upgrade):
+    from fastapi.testclient import TestClient
+    from serein import work_tasks
+    from serein.api.http import create_app
+    from test_event_append_capacity import _api_outputs
+
+    earlier,later=same_target_pending(settings)
+    calls=_api_outputs(settings,monkeypatch,lambda request:None)
+    client=TestClient(create_app(settings,token='synthetic',live=True),
+                      headers={'Authorization':'Bearer synthetic'})
+
+    def resume(item,*,replan=False):
+        result=client.post('/v1/pipeline/resume-pending',json={'pending_id':item['id'],'replan':replan})
+        assert result.json()['status']=='resumed',result.text
+        queued=client.post('/v1/pipeline/next',json={'include_recent':True}).json()
+        return asyncio.run(work_tasks.execute(settings.database,'pipeline',
+            lambda:work_tasks.work(settings,'pipeline',{'include_recent':True}),queued_id=queued['run_id']))
+
+    # Continuing the later cut cannot overtake an earlier open reservation.
+    assert resume(later)['events']==0
+    if upgrade:
+        with Store(settings.database) as store:
+            store.conn.execute("""UPDATE pipeline_batches SET input_json=json_set(input_json,'$.runtime_revision','old')
+                WHERE id IN (SELECT batch_id FROM pipeline_pending_materials)""")
+        assert client.post('/v1/pipeline/resume-pending',json={'pending_id':earlier['id']}).is_client_error
+    assert resume(earlier,replan=upgrade)['events']==1
+    assert [r['role'] for r in calls]==(['event_curator','event_writer'] if upgrade else ['event_writer'])
+    with Store(settings.database,read_only=True) as store:
+        assert [r[0] for r in store.conn.execute('SELECT raw_id FROM raw_processing ORDER BY raw_id')]==[1,2,3,4]
+        current=store.conn.execute("SELECT item_id,body FROM fact_events WHERE status='active'").fetchone()
+    assert pending.detail(settings.database,earlier['id'])['status']=='resolved'
+    assert pending.detail(settings.database,later['id'])['status']=='open'
+
+    # The saved later draft still targets the old leaf. Never redirect it to the successor.
+    calls.clear()
+    if not upgrade:
+        assert resume(later)['events']==0
+        assert not calls and pending.detail(settings.database,later['id'])['status']=='open'
+    assert resume(later,replan=True)['events']==1
+    assert calls[-1]['event']['base_event_ids']==[current['item_id']]
+    with Store(settings.database,read_only=True) as store:
+        active,=store.conn.execute("SELECT item_id,body FROM fact_events WHERE status='active'")
+        assert active['body']==current['body']+'\n\nWe agreed to Book club plan 3'
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0]==3
+        assert store.conn.execute('SELECT count(*) FROM fact_event_sources WHERE item_id=?',(active['item_id'],)).fetchone()[0]==6
+        assert [r[0] for r in store.conn.execute('SELECT outcome FROM raw_processing')]==['settled']*6
+        assert all(item['status']=='resolved' for item in pending.entries(store.conn))
+
+
+def test_new_work_cannot_overtake_pending_on_replaced_event(settings):
+    earlier,later=same_target_pending(settings)
+    pending.resume(settings.database,earlier['id'])
+    assert asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))['events']==1
+    ingest(settings,4)
+    blocked=asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))
+    assert blocked['status']=='retained' and str(later['id']) in blocked['reason']
+    with Store(settings.database,read_only=True) as store:
+        assert not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id>=5').fetchone()
+    pending.resume(settings.database,later['id'],replan=True)
+    assert asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))['events']==1
+    with Store(settings.database,read_only=True) as store:
+        assert [r[0] for r in store.conn.execute('SELECT raw_id FROM raw_processing ORDER BY raw_id')]==[1,2,3,4,5,6]
+
+
+@pytest.mark.parametrize('other',['running','replanning','overlapping'])
+def test_same_target_does_not_bypass_active_or_ambiguous_reservation(settings,other):
+    earlier,later=same_target_pending(settings)
+    pending.resume(settings.database,earlier['id'])
+    if other!='overlapping':
+        pending.resume(settings.database,later['id'],replan=other=='replanning')
+    else:
+        with Store(settings.database) as store:
+            store.conn.execute("UPDATE pipeline_pending_materials SET source_ids_json='[4,5,6]' WHERE id=?",(later['id'],))
+    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))
+    assert result['status']=='retained' and str(later['id']) in result['reason']
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0]==1
+        assert not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id>2').fetchone()
+    if other=='running':
+        # Both complete drafts are now parked against one another. Neither
+        # needs another model request to let the older one finish.
+        async def no_request(*args):
+            pytest.fail('a saved draft should be reused')
+        assert asyncio.run(p.advance(settings.database,include_recent=True,runner=no_request))['status']=='retained'
+        with Store(settings.database,read_only=True) as store:
+            assert [(m['status'],m['batch_status']) for m in pending.entries(store.conn)]==[('open','waiting_materials')]*2
+        pending.resume(settings.database,earlier['id'])
+        assert asyncio.run(p.advance(settings.database,include_recent=True,runner=no_request))['events']==1
+        assert pending.detail(settings.database,later['id'])['status']=='open'
+
+
+@pytest.mark.parametrize('switch_target',[False,True])
+def test_distinct_targets_on_one_track_do_not_give_priority_on_switch(settings,switch_target):
+    def advance(target=None,*,hold=False):
+        async def choose(role,request):
+            if role=='event_writer' and hold:return await insufficient(role,request)
+            output=output_for(role,request)
+            if role=='event_curator':
+                bases=request['component']['base_event_candidates']
+                selected=[b['event_id'] for b in bases if target in b['source_message_ids']]
+                output['events'][0].update(action='extend' if selected else 'create',base_event_ids=selected)
+            return output
+        return asyncio.run(p.advance(settings.database,include_recent=True,runner=choose))
+
+    for number in (1,2):
+        ingest(settings,number)
+        assert advance()['events']==1
+    ingest(settings,3)
+    assert advance(1,hold=True)['pending']==2
+    ingest(settings,4)
+    result=advance(3,hold=switch_target)
+    if switch_target:
+        with Store(settings.database,read_only=True) as store:
+            later,earlier=pending.entries(store.conn)
+        pending.resume(settings.database,earlier['id'],replan=True)
+        blocked=advance(3)
+        assert blocked['status']=='retained' and str(later['id']) in blocked['reason']
+    else:
+        assert result['events']==1
+    with Store(settings.database,read_only=True) as store:
+        assert not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id IN (5,6)').fetchone()
+
+
+def test_settled_update_in_mixed_batch_does_not_reserve_its_successor(settings):
+    ingest(settings)
+    asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))
+    ingest(settings,2);ingest(settings,3)
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE raw_events SET created_at='2025-01-02T00:02:00Z' WHERE id IN (5,6)")
+        track=store.conn.execute('SELECT id FROM pipeline_tracks').fetchone()[0]
+
+    async def separate(role,request):
+        output=output_for(role,request)
+        if role=='track_router':
+            for row in output['message_assignments']:
+                row['primary_track_ref']='new:1' if row['source_message_id'] in (5,6) else track
+            card=output['track_updates'][0]
+            card['track_ref']=track
+            if len(request['messages'])>2:
+                output['track_updates'].append({**card,'track_ref':'new:1','subject':'Independent plan'})
+        if role=='event_writer' and not request['event']['base_event_ids']:return await insufficient(role,request)
+        return output
+
+    assert asyncio.run(p.advance(settings.database,include_recent=True,runner=separate))['events']==1
+    ingest(settings,4)
+    assert asyncio.run(p.advance(settings.database,include_recent=True,runner=separate))['events']==1
+    with Store(settings.database,read_only=True) as store:
+        item,=pending.entries(store.conn)
+        assert item['status']=='open' and item['source_ids']==[5,6]
+
+
+def test_same_target_explicit_whole_adoption_still_settles_together(settings):
+    ingest(settings)
+    asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))
+    ingest(settings,2)
+    asyncio.run(p.advance(settings.database,include_recent=True,runner=insufficient))
+    ingest(settings,3)
+    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=adopting(pending_plan=2)))
+    assert result['events']==1 and result['processed_originals']==4
+    with Store(settings.database,read_only=True) as store:
+        item,=pending.entries(store.conn)
+        assert item['status']=='resolved'
+        active=store.conn.execute("SELECT item_id FROM fact_events WHERE status='active'").fetchone()[0]
+        assert store.conn.execute('SELECT count(*) FROM fact_event_sources WHERE item_id=?',(active,)).fetchone()[0]==6
 
 
 def test_insufficient_is_reserved_and_resume_reuses_the_cut(settings):

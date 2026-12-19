@@ -295,6 +295,9 @@ def resume(database,pending_id,*,replan=False):
         if checked!=ids:raise Conflict('待处理原话已变化')
         batch_id=row['batch_id']
         data['resume_pending_id']=pending_id
+        # Preserve the claim across a batch change, without carrying over a
+        # discarded plan. A newly selected target has no priority on replan.
+        data['resume_target_ids']=sorted(_reserved_targets(store.conn,batch_id))
         if row['batch_status']=='done' or replan:
             new_id='pipeline:'+uuid4().hex
             fresh=deepcopy(data);fresh.pop('task_snapshot_compacted',None)
@@ -347,19 +350,65 @@ def resume(database,pending_id,*,replan=False):
         return {'status':'resumed','batch_id':batch_id}
 
 
+def _precedes(current,other):
+    # Resume/replan can replace a batch. Require stable pending order AND
+    # strictly separated original ranges (the same source order as catalog).
+    if (not current or current['id']>=other['id'] or other['status']!='open'
+            or other['batch_status'] not in ('done','waiting_materials')):
+        return False
+    earlier=json.loads(current['source_ids_json'])
+    later=json.loads(other['source_ids_json'])
+    return bool(earlier and later and max(earlier)<min(later))
+
+
+def _reserved_targets(conn,batch_id):
+    # A partial settlement retains even the jobs it already committed.
+    return {r[0] for r in conn.execute("""
+        SELECT base.value FROM pipeline_jobs j,json_each(j.output_json,'$.events') event,
+            json_each(event.value,'$.base_event_ids') base
+        WHERE j.batch_id=:batch AND j.role LIKE 'event_curator:%'
+        UNION
+        SELECT base.value FROM pipeline_jobs j,json_each(j.request_json,'$.event.base_event_ids') base
+        WHERE j.batch_id=:batch AND j.role LIKE 'event_writer:%'
+        EXCEPT
+        SELECT old.value FROM fact_event_settlement_operations op,json_each(op.result_json,'$.items') item,
+            json_each(item.value,'$.superseded_item_ids') old WHERE op.operation_id=:batch
+    """,{'batch':batch_id})}
+
+
 def assert_targets_available(conn,batch_id,plans):
     """An unrelated job must not overtake a pending update of the same Event."""
     from ..compat.germany.fact_events import FactEventSettlementBlockedError
     adopting={i for component,_,_ in plans for i in component.get('adopted_pending_ids',[])}
     bases={b for _,plan,_ in plans for event in plan['events'] for b in event['base_event_ids']}
     if not bases:return
-    for row in conn.execute("SELECT id,batch_id FROM pipeline_pending_materials WHERE status IN ('open','running') AND batch_id<>?",(batch_id,)):
-        if row['id'] in adopting:continue
-        for job in conn.execute("SELECT output_json,request_json FROM pipeline_jobs WHERE batch_id=? AND (role LIKE 'event_curator:%' OR role LIKE 'event_writer:%')",(row['batch_id'],)):
-            output=json.loads(job['output_json'] or '{}');request=json.loads(job['request_json'])
-            reserved={b for e in output.get('events',[]) for b in e.get('base_event_ids',[])}
-            reserved.update(request.get('event',{}).get('base_event_ids',[]))
-            if bases & reserved:raise FactEventSettlementBlockedError('旧 Event 仍有待补写材料，请先承接或完成待办 '+str(row['id']))
+    pending=conn.execute("""SELECT pm.id,pm.batch_id,pm.status,pm.source_ids_json,b.status AS batch_status,
+            json_extract(b.input_json,'$.resume_pending_id') AS resumed,
+            json_extract(b.input_json,'$.resume_target_ids') AS prior_targets
+        FROM pipeline_pending_materials pm JOIN pipeline_batches b ON b.id=pm.batch_id
+        WHERE pm.status IN ('open','running') ORDER BY pm.id""").fetchall()
+    if not pending:return
+    current=next((row for row in pending if row['batch_id']==batch_id and row['id']==row['resumed']
+                  and row['batch_status']=='pending'),None)
+    prior=set(json.loads(current['prior_targets'] or '[]')) if current else set()
+    # Once the earlier update lands, the later reservation still protects its
+    # successor. This is only a conflict lookup; never retarget a frozen draft.
+    histories={base:set() for base in bases}
+    for base,old in conn.execute("""WITH RECURSIVE targets(base,id) AS (
+        SELECT value,value FROM json_each(?) UNION
+        SELECT t.base,e.predecessor_id FROM fact_event_replacement_edges e JOIN targets t ON e.successor_id=t.id
+    ) SELECT base,id FROM targets""",(encode(sorted(bases)),)):
+        histories[base].add(old)
+    for row in pending:
+        if row['batch_id']==batch_id or row['id'] in adopting:continue
+        reserved=_reserved_targets(conn,row['batch_id'])
+        if row['status']=='running' or row['batch_status']=='pending':
+            # A newly claimed replan may not have written its first job yet.
+            reserved.update(json.loads(row['prior_targets'] or '[]'))
+        for history in histories.values():
+            if not history & reserved:continue
+            if history & prior and _precedes(current,row):continue
+            raise FactEventSettlementBlockedError('旧 Event 仍有待补写材料，请先承接或完成待办 '+str(row['id'])+'。旧 Event 更新后，请对本批重切分。')
 
 
 def router_context(database,cards,recent,before_id):
