@@ -92,6 +92,16 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
       await continueWork(replan?'已重建这批材料的整理方案，旧记录保留。':'已恢复这批材料，成功阶段保留。');
     }catch(e){setError(e.message);}finally{setBusy(false);}
   }
+  async function resolvePending(){
+    if(busy||running||!detail?.resolution)return;
+    setBusy(true);setError('');setNotice('');
+    try{
+      const result=await call('resolve-pending',{pending_id:detail.id,revision:detail.resolution.revision,confirm:'RESOLVE_PROCESSED_PENDING'});
+      if(result.status!=='resolved')throw new Error('待办未结清，请重新查看。');
+      setNotice(`已结清待办 ${detail.id}，原话和 Event 均保留。`);setDetail(null);setPreview(null);
+      const status=await call('status');accept(status);onChange?.(status);
+    }catch(e){setError(e.message);}finally{setBusy(false);}
+  }
   async function previewRecovery(item,action='split'){
     if(busy||running)return;setBusy(true);setError('');
     try{setPreview({...await call('recovery-preview',{batch_id:item.batch_id,...(action==='skip'?{}:{max_input_chars:Number(limit)})}),pending_id:item.id,action});}
@@ -149,7 +159,7 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
         <button type="button" disabled={recoveryDisabled} onClick={()=>previewRecovery(item)} aria-label="按更小材料重新整理" title="按更小材料重新整理">拆分</button>
         {item.can_skip&&<button type="button" disabled={recoveryDisabled} onClick={()=>previewRecovery(item,'skip')} aria-label="跳过本批，保留原话" title="跳过本批，保留原话">跳过</button>}
       </div>
-      <p className="pending-material__meta">“查看”可读原话与最后输出。“继续”保留成功步骤。重新归线或切分会生成新方案，重新调用模型可能产生费用。</p>
+      <p className="pending-material__meta">“查看”可读原话与最后输出，核对全部已处理后可单独结清。“继续”保留成功步骤。重新归线或切分会生成新方案，重新调用模型可能产生费用。</p>
       {preview?.pending_id===item.id&&<div className="pending-recovery" role="region" aria-label={preview.action==='skip'?'确认跳过这批材料':'拆分预览'}>
         {preview.action==='skip'?<><h5>仅跳过这批材料的 Event 整理？</h5><p>共 {preview.originals} 条原话、{preview.original_chars?.toLocaleString()} 字符，将标记为手动跳过。原话和已有 Event 保留；这批原话不会再自动生成 Event。</p></>:<>
           <label className="settings-field"><span>每批原话字符上限</span><input type="number" min="2000" max="100000" value={limit} onChange={event=>setLimit(event.target.value)}/></label>
@@ -164,6 +174,12 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
     {detail&&<section className="pending-material-detail" ref={material} tabIndex={-1} aria-label={`待办 ${detail.id} 的原话与最后输出`}>
       <header><h4>待办 {detail.id} 的原话与最后输出</h4><button type="button" onClick={()=>{readSequence.current++;setDetail(null);}} aria-label="收起材料" title="收起材料">收起</button></header>
       <p>{displayPipelineReason(detail.reason)}</p>
+      {detail.resolution&&open.some(item=>item.id===detail.id&&item.batch_id===detail.batch_id&&item.status==='open')&&
+        <div className="pending-recovery">
+          <p>本批原话均已处理。已关联 Event {detail.resolution.settled} 条，自动跳过 {detail.resolution.skipped} 条，手动跳过 {detail.resolution.manual_skip} 条。</p>
+          <p>只结清这份待办，保留原话和已有 Event，不重新整理或调用模型。</p>
+          <button type="button" disabled={busy||running} onClick={resolvePending}>确认结清这份待办</button>
+        </div>}
       <h5>这一批原话</h5>
       <p className="pending-material__meta">按原话顺序展示，长消息可展开全文。{detail.originals??detail.messages.length} 条 · {detail.original_chars?.toLocaleString()??'—'} 字符。</p>
       <div className="pending-originals">{detail.messages.map((message,index)=><article key={message.id??index} data-raw-id={message.id} tabIndex={-1}>

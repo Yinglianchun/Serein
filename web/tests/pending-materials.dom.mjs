@@ -16,15 +16,17 @@ const directory=await mkdtemp(join(tmpdir(),'serein-pending-dom-'));
 const output=await build({stdin:{contents:`import React,{act} from 'react';import {createRoot} from 'react-dom/client';import {PendingMaterials} from './src/components/PendingMaterials.jsx';export {act};export function mount(work){const root=createRoot(document.getElementById('root'));root.render(<PendingMaterials work={work}/>);return root;}`,resolveDir:webRoot,loader:'jsx'},jsx:'automatic',bundle:true,platform:'node',format:'esm',write:false,define:{'process.env.NODE_ENV':'"development"'}});
 const path=join(directory,'bundle.mjs');await writeFile(path,output.outputFiles[0].text);
 const {act,mount}=await import(pathToFileURL(path));let root,busy=false,skipped=false;const requests=[];
+let resolution;
 const item={id:17,batch_id:'synthetic',status:'open',kind:'writing',reason:'Synthetic writer failure',summary:'Book club',originals:2,original_chars:100,can_skip:true,
   locator:{source:'synthetic',session_id:'book-chat',first_at:'2025-01-01T00:00:00Z',last_at:'2025-01-01T00:01:00Z',first_raw_id:101,last_raw_id:102,preview:'FIRST_SNIPPET',longest_message:{id:102,role:'assistant',chars:2000}},
   resolved_event_ids:[],last_attempt:{role:'event_writer:0:0',error:'Synthetic error',output_chars:20}};
 globalThis.fetch=async(url,options={})=>{
   requests.push({url,body:options.body?JSON.parse(options.body):null});let result;
-  if(url.endsWith('/pending/17'))result={id:17,batch_id:'synthetic',messages:[{id:101,role:'user',content:'SYNTHETIC_ORIGINAL'},
+  if(url.endsWith('/pending/17'))result={id:17,batch_id:'synthetic',resolution,messages:[{id:101,role:'user',content:'SYNTHETIC_ORIGINAL'},
     {id:102,role:'assistant',content:'L'.repeat(2000)}],last_attempt:{id:2,output_text:'SYNTHETIC_LATEST_OUTPUT'},
     last_error:{id:1,error:'Synthetic earlier error',output_text:'SYNTHETIC_BAD_OUTPUT'}};
   else if(url.endsWith('/resume-pending'))result={status:busy?'busy':'resumed'};
+  else if(url.endsWith('/resolve-pending'))result={status:'resolved'};
   else if(url.endsWith('/next'))result={status:'queued'};
   else if(url.endsWith('/status'))result={pending_materials:[{...item,status:skipped?'resolved_skipped':'resolved',resolved_event_ids:skipped?[]:['event-synthetic']}]};
   else if(url.endsWith('/recovery-preview'))result={pending_id:17,batch_id:'synthetic',originals:2,original_chars:100,max_input_chars:5000,batches:2,oversized_batches:0,can_rebatch:true};
@@ -58,7 +60,25 @@ test('pending summaries do not fetch originals until explicitly opened',async()=
   const previous=[...detail.querySelectorAll('details')].find(node=>node.querySelector('summary')?.textContent==='查看上一次错误');
   assert(!previous.open);assert.match(previous.textContent,/SYNTHETIC_BAD_OUTPUT/);
   assert.equal(document.querySelectorAll('.pending-originals article').length,2);
+  assert(!button('确认结清这份待办'));
   assert.equal(document.querySelector('.pending-originals article pre').textContent,'SYNTHETIC_ORIGINAL');
+});
+test('verified disposition needs confirmation and refreshes without scheduling another run',async()=>{
+  resolution={settled:1,skipped:1,manual_skip:0,revision:'checked'};
+  try{
+    await render('running');await click('查看原话与最后输出');
+    assert(button('确认结清这份待办').disabled);
+    await render('idle');await click('查看原话与最后输出');
+    assert.match(document.body.textContent,/已关联 Event 1 条，自动跳过 1 条，手动跳过 0 条/);
+    assert.equal(requests.length,1);
+    await click('确认结清这份待办');
+    assert.deepEqual(requests.slice(1),[
+      {url:'/__serein/pipeline/resolve-pending',body:{pending_id:17,revision:'checked',confirm:'RESOLVE_PROCESSED_PENDING'}},
+      {url:'/__serein/pipeline/status',body:null},
+    ]);
+    assert(!button('确认结清这份待办'));
+    assert.match(document.body.textContent,/已结清待办 17/);
+  }finally{resolution=undefined;}
 });
 test('continuing a pending item sends its id and starts work only after resume',async()=>{
   await render();await click('从失败步骤继续');assert.deepEqual(requests[0].body,{pending_id:17,replan:false});assert(requests.some(r=>r.url.endsWith('/next')));assert.match(document.body.textContent,/event-synthetic/);
