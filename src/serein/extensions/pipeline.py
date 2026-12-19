@@ -169,9 +169,18 @@ SCOPE_HEAD="""NOT EXISTS (SELECT 1 FROM pipeline_batches h WHERE h.scope=b.scope
 QUEUE_ORDER="COALESCE(json_extract(b.input_json,'$.queue_order'),b.rowid),COALESCE(json_extract(b.input_json,'$.recovery_path'),''),b.rowid"
 
 
-def pending_session_messages(conn, source, session, filters):
+def _pending_filters(conn):
+    upload=''
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='file_imports'").fetchone():
+        upload=" AND (json_extract(r.metadata_json,'$.import_upload_id') IS NULL OR json_extract(r.metadata_json,'$.import_upload_id') IN (SELECT id FROM file_imports WHERE cursor=COALESCE(json_extract(payload_json,'$.total'),json_array_length(payload_json,'$.entries'))))"
+    boundary=" AND NOT EXISTS (SELECT 1 FROM pipeline_import_boundaries b WHERE b.upload_id=json_extract(r.metadata_json,'$.import_upload_id') AND b.released=0)"
+    return upload+boundary+pending_materials.reservation_clause()
+
+
+def pending_session_messages(conn, source, session, filters, *, timing_only=False):
     page_size = 48
-    query = ('SELECT r.* FROM raw_events r WHERE source=? AND session_id=? '
+    columns = 'r.id,r.role,r.created_at,r.metadata_json' if timing_only else 'r.*'
+    query = ('SELECT '+columns+' FROM raw_events r WHERE source=? AND session_id=? '
              'AND NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)' + filters)
     after = None
     while True:
@@ -181,7 +190,10 @@ def pending_session_messages(conn, source, session, filters):
         for row in conn.execute(query + clause + ' ORDER BY r.id LIMIT ?', (*args, page_size)):
             count += 1
             after = row['id']
-            yield task_message(row)
+            if timing_only:
+                yield {'role':row['role'],'created_at':row['created_at'],'metadata':json.loads(row['metadata_json'] or '{}')}
+            else:
+                yield task_message(row)
         if count < page_size:
             return
 
@@ -273,18 +285,14 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                 for card in cards:store.conn.execute('INSERT OR IGNORE INTO pipeline_tracks VALUES (?,?,?)',(card['track_id'],old_data['scope'],encode(card)))
                 record_routes(store.conn,old['id'],assignments)
             store.conn.execute("UPDATE pipeline_batches SET status='superseded_input_budget' WHERE id=?",(old['id'],))
-        complete_upload=''
-        if store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='file_imports'").fetchone():
-            complete_upload=" AND (json_extract(r.metadata_json,'$.import_upload_id') IS NULL OR json_extract(r.metadata_json,'$.import_upload_id') IN (SELECT id FROM file_imports WHERE cursor=COALESCE(json_extract(payload_json,'$.total'),json_array_length(payload_json,'$.entries'))))"
-        import_boundary=" AND NOT EXISTS (SELECT 1 FROM pipeline_import_boundaries b WHERE b.upload_id=json_extract(r.metadata_json,'$.import_upload_id') AND b.released=0)"
-        import_boundary+=pending_materials.reservation_clause()
-        scopes=store.conn.execute('SELECT r.source,r.session_id FROM raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)'+complete_upload+import_boundary+' ORDER BY r.id')
+        filters=_pending_filters(store.conn)
+        scopes=store.conn.execute('SELECT r.source,r.session_id FROM raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)'+filters+' ORDER BY r.id')
         visited = set()
         for source,session in scopes:
             if (source, session) in visited:continue
             visited.add((source, session))
             if digest(encode([source,session]))[:20] in held_scopes:continue
-            rows = pending_session_messages(store.conn, source, session, complete_upload + import_boundary)
+            rows = pending_session_messages(store.conn, source, session, filters)
             # Test the watermark on whole envelopes, even across database pages.
             eligible_rows = (m for unit in iter_dialogue_units(rows)
                              if max(datetime.fromisoformat(m['created_at'].replace('Z','+00:00')) for m in unit)<=watermark
@@ -2008,7 +2016,7 @@ async def first_event_writer_pass(database,batch,component,plan,index,runner):
 async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repair=False,_isolated_batch=None):
     initialize(database)
     batch=_isolated_batch or new_batch(database,include_recent,retry_repair=retry_repair)
-    if not batch:return held_result(database) or {'status':'current','note':'No stable dialogue units are ready.'}
+    if not batch:return held_result(database,include_recent=include_recent) or {'status':'current','note':'No stable dialogue units are ready.'}
     data=json.loads(batch['input_json']);plans=[]
     if data.get('runtime_revision')!=runtime_revision():
         return json.loads(batch['result_json'])
@@ -2171,16 +2179,48 @@ async def flush_routes(database):
     with execution(database):return await _flush_routes_frozen(database)
 
 
-def scope_holds(database):
+def _unrouted_holds(conn,seen,include_recent):
+    """Report only chats with another complete unit waiting behind an unrouted reservation."""
+    # Status can run before the first pipeline initialization after an upgrade.
+    if conn.execute("""SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN
+            ('pipeline_pending_materials','raw_processing','raw_events','pipeline_import_boundaries')""").fetchone()[0]!=4:return
+    current=datetime.now(TZ)
+    watermark=current if include_recent else current.replace(hour=3,minute=0,second=0,microsecond=0)
+    if current<watermark:return
+    cutoff=watermark-timedelta(minutes=20)
+    filters=None
+    for row in conn.execute("""SELECT pm.id,pm.scope,pm.status,pm.batch_id,
+            json_extract(b.input_json,'$.routing_messages[0].source') AS source,
+            json_extract(b.input_json,'$.routing_messages[0].original_session_id') AS session
+            FROM pipeline_pending_materials pm JOIN pipeline_batches b ON b.id=pm.batch_id AND b.scope=pm.scope
+            WHERE pm.status IN ('open','running') AND pm.kind='unrouted' ORDER BY pm.id"""):
+        scope=row['scope']
+        if scope in seen or digest(encode([row['source'],row['session']]))[:20]!=scope:continue
+        seen.add(scope)
+        if filters is None:filters=_pending_filters(conn)
+        messages=pending_session_messages(conn,row['source'],row['session'],filters,timing_only=True)
+        for unit in iter_dialogue_units(messages):
+            if not dialogue_unit_is_complete(unit):continue
+            times=[datetime.fromisoformat(m['created_at'].replace('Z','+00:00')) for m in unit]
+            if max(times)>watermark or (not include_recent and times[-1]>cutoff):continue
+            action='已领取，请等待归线完成。' if row['status']=='running' else '尚未归线，请在待办中查看并继续或重归线。'
+            yield {'status':'blocked','hold_status':'unrouted','scope':scope,'batch_id':row['batch_id'],
+                   'pending_id':row['id'],'reason':f"待办 {row['id']} {action}"}
+            break
+
+
+def scope_holds(database,*,include_recent=True):
     with Store(database,read_only=True) as store:
-        return [{**json.loads(row['result_json'] or '{}'),'batch_id':row['id'],
+        holds=[{**json.loads(row['result_json'] or '{}'),'batch_id':row['id'],
                  'scope':row['scope'],'hold_status':row['status']}
                 for row in store.conn.execute("SELECT * FROM pipeline_batches WHERE status IN "
                     "('needs_repair','paused_failure','retry_wait','routing_only') ORDER BY rowid")]
+        holds.extend(_unrouted_holds(store.conn,{h['scope'] for h in holds},include_recent))
+        return holds
 
 
-def held_result(database):
-    holds=scope_holds(database)
+def held_result(database,*,include_recent=True):
+    holds=scope_holds(database,include_recent=include_recent)
     if not holds:return None
     # Keep the actionable repair result compatible with existing manual clients.
     if len(holds)==1 and holds[0].get('status')=='needs_repair':
@@ -2215,13 +2255,8 @@ async def _flush_routes_frozen(database):
         held.update(row[0] for row in store.conn.execute("SELECT scope FROM pipeline_pending_materials WHERE status IN ('open','running') AND kind='unrouted'"))
         frozen=[dict(row) for row in store.conn.execute("SELECT b.* FROM pipeline_batches b WHERE "
                 "b.id LIKE 'route:%' AND b.status IN ('routing_only','retry_wait') AND "+SCOPE_HEAD+" ORDER BY "+QUEUE_ORDER)]
-        upload=''
-        if store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='file_imports'").fetchone():
-            upload=" AND (json_extract(r.metadata_json,'$.import_upload_id') IS NULL OR json_extract(r.metadata_json,'$.import_upload_id') IN (SELECT id FROM file_imports WHERE cursor=COALESCE(json_extract(payload_json,'$.total'),json_array_length(payload_json,'$.entries'))))"
-        import_boundary=" AND NOT EXISTS (SELECT 1 FROM pipeline_import_boundaries b WHERE b.upload_id=json_extract(r.metadata_json,'$.import_upload_id') AND b.released=0)"
-        import_boundary+=pending_materials.reservation_clause()
         # Read cached rows too, so filtering never invents a different unit start.
-        rows=[task_message(r) for r in store.conn.execute("SELECT r.* FROM raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)"+upload+import_boundary+' ORDER BY r.id')]
+        rows=[task_message(r) for r in store.conn.execute("SELECT r.* FROM raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)"+_pending_filters(store.conn)+' ORDER BY r.id')]
         cached={row[0] for row in store.conn.execute('SELECT raw_id FROM pipeline_routes UNION SELECT raw_id FROM pipeline_route_provenance')}
     for batch in frozen:
         detail=json.loads(batch['result_json'] or '{}')
@@ -2293,11 +2328,11 @@ async def _scheduled_advance(database):
     if current.hour<3:return {'status':'waiting_settlement_window'}
     with Store(database,read_only=True) as store:
         row=store.conn.execute('SELECT completed FROM pipeline_schedule WHERE day=?',(day,)).fetchone()
-    held=held_result(database)
+    held=held_result(database,include_recent=False)
     if row and row[0] and not held:return {'status':'settled_today'}
     if held:
         with Store(database) as store:store.conn.execute('INSERT OR REPLACE INTO pipeline_schedule VALUES (?,0)',(day,))
     result=await _advance(database)
-    if result['status']=='current' and not held_result(database):
+    if result['status']=='current' and not held_result(database,include_recent=False):
         with Store(database) as store:store.conn.execute('INSERT OR REPLACE INTO pipeline_schedule VALUES (?,1)',(day,))
     return result
