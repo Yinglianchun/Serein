@@ -23,6 +23,119 @@ def _component(track, messages, bridge=None):
             'base_event_candidate_overflow': []}
 
 
+def chain_review(direct=False):
+    # A--B--C is one bounded review. The output order is A, C, B.
+    tracks = 'aabbc' + ('a' if direct else '')
+    bridges = {2: 'b', 4: 'c'}
+    if direct:
+        bridges[6] = 'c'
+    messages = [{'id': i, 'track_id': track, 'session_id': 1, 'role': 'user',
+                 'content': f'Original {i}', 'created_at': f'2026-01-01T00:0{i}:00Z'}
+                for i, track in enumerate(tracks, 1)]
+    parts = []
+    for track in 'abc':
+        part = _component(track, [m for m in messages if track in (m['track_id'], bridges.get(m['id']))])
+        for unit in part['memberships']:
+            root = unit['unit_root_message_id']
+            if root in bridges:
+                unit['routing_role'] = 'bridge'
+                part['context_edges'].append({'unit_root_message_id': root,
+                                              'track_id': bridges[root], 'relation': 'bridge'})
+        parts.append(part)
+    component, = bounded_components(parts)
+    owners = [[1, 2], [4, 5], [2, 3, 4]]
+    if direct:
+        owners[0].append(6)
+        owners[1].append(6)
+    proposal = {'events': [{'action': 'create', 'primary_track_id': track, 'base_event_ids': [],
+                            'owned_unit_roots': roots} for track, roots in zip('acb', owners)],
+        'skip_unit_roots': [], 'defer_unit_roots': [], 'decision_review': {
+            'events': [{'event_index': i, 'reason': f'Activity {i}'} for i in range(3)],
+            'boundaries': [boundary(1, 2, 5, 3)], 'dispositions': [], 'continuations': []}}
+    return component, proposal
+
+
+def boundary(left, right, *sources):
+    return {'left_event_index': left, 'right_event_index': right, 'reason': 'Different activities',
+            'evidence': [{'source_message_id': i, 'quote': f'Original {i}'} for i in sources]}
+
+
+def test_array_adjacency_alone_does_not_require_indirect_cross_track_evidence():
+    from serein.extensions.pipeline_latest import build_event_track_curator_prompt
+    component, proposal = chain_review()
+    plan = normalize_event_curator_output(proposal, component)
+    assert [event['source_message_ids'] for event in plan['events']] == [[1, 2], [4, 5], [2, 3, 4]]
+    assert '仅经第三条 Track' in build_event_track_curator_prompt('2026-01-01', component)
+    # Old complete receipts remain valid, and voluntary evidence is still checked.
+    proposal['decision_review']['boundaries'].append(boundary(0, 1, 1, 5))
+    assert normalize_event_curator_output(proposal, component)['events'] == plan['events']
+    proposal['decision_review']['boundaries'][-1]['evidence'].pop()
+    with pytest.raises(ValueError, match='boundaries'):
+        normalize_event_curator_output(proposal, component)
+
+
+def test_reverse_direct_bridge_and_whole_source_ownership_still_required():
+    component, proposal = chain_review()
+    proposal['decision_review']['boundaries'].clear()
+    with pytest.raises(ValueError, match='boundaries'):
+        normalize_event_curator_output(proposal, component)
+    proposal['decision_review']['boundaries'].append(boundary(1, 2, 5, 3))
+    proposal['events'][1]['owned_unit_roots'].remove(4)
+    with pytest.raises(ValueError, match='Missing bridge ownership'):
+        normalize_event_curator_output(proposal, component)
+
+
+def test_direct_bridge_closing_a_triangle_still_requires_evidence_after_exclusion():
+    component, proposal = chain_review(direct=True)
+    # The edge was not needed to form the joint group. Even if only A owns
+    # the last bridge, the declared A-C link still requires a boundary.
+    proposal['events'][1]['owned_unit_roots'].remove(6)
+    proposal['decision_review']['bridge_exclusions'] = [{
+        'unit_root_message_id': 6, 'excluded_track_id': 'c', 'reason': 'Only A uses this transition',
+        'evidence': [{'source_message_id': 6, 'quote': 'Original 6'}]}]
+    with pytest.raises(ValueError, match='boundaries'):
+        normalize_event_curator_output(proposal, component)
+    proposal['decision_review']['boundaries'].append(boundary(0, 1, 1, 5))
+    plan = normalize_event_curator_output(proposal, component)
+    assert [event['source_message_ids'] for event in plan['events']] == [[1, 2, 6], [4, 5], [2, 3, 4]]
+
+
+def test_indirect_neighbours_do_not_remove_interleaved_same_track_boundary():
+    component, proposal = chain_review()
+    extra = {**component['messages'][0], 'id': 7, 'content': 'Original 7'}
+    component['messages'].append(extra)
+    component['context_messages'].append(extra)
+    component['memberships'].append({**component['memberships'][0],
+                                     'unit_root_message_id': 7, 'source_message_ids': [7]})
+    proposal['events'].insert(2, {**proposal['events'][0], 'owned_unit_roots': [7]})
+    review = proposal['decision_review']
+    review['events'].append({'event_index': 3, 'reason': 'Another activity'})
+    review['boundaries'] = [boundary(2, 3, 7, 3)]
+    with pytest.raises(ValueError, match='boundaries'):
+        normalize_event_curator_output(proposal, component)
+    review['boundaries'].append(boundary(0, 2, 1, 7))
+    assert len(normalize_event_curator_output(proposal, component)['events']) == 4
+
+
+def test_indirect_boundary_exemption_keeps_the_whole_bridge_unit():
+    from serein.extensions.pipeline_latest import _expand_compact_event_curator_output
+    component, proposal = chain_review()
+    tail = {**component['messages'][3], 'id': 6, 'role': 'assistant', 'content': 'Transition follow-up'}
+    component['messages'].append(tail)
+    component['context_messages'].append(tail)
+    component['memberships'][3]['source_message_ids'].append(6)
+    plan = normalize_event_curator_output(proposal, component)
+    for event in plan['events'][1:]:
+        assert {4, 6} <= set(event['source_message_ids'])
+    review = proposal.pop('decision_review')
+    expanded = _expand_compact_event_curator_output(proposal, component)
+    expanded['decision_review'] = review
+    bindings = expanded['events'][1]['source_bindings']
+    bindings.remove(next(row for row in bindings if row['source_message_id'] == 6))
+    with pytest.raises(ValueError, match='atomic dialogue unit'):
+        normalize_event_curator_output(expanded, component)
+
+
 def test_declared_bridge_joins_two_tracks_but_needs_source_backed_continuation():
     messages = [{'id': 1, 'track_id': 'a', 'session_id': 1, 'content': 'Check the map.', 'created_at': '2026-01-01T00:00:00Z'},
                 {'id': 2, 'track_id': 'a', 'session_id': 1, 'content': 'The route is clear; now inspect the sign.', 'created_at': '2026-01-01T00:01:00Z'},

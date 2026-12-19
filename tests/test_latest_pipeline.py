@@ -425,6 +425,154 @@ def test_curator_omission_does_not_block_independent_track_in_same_batch(setting
         assert [row[0] for row in store.conn.execute('SELECT raw_id FROM raw_processing ORDER BY raw_id')] == [3, 4]
 
 
+@pytest.mark.parametrize('independent', [True, False])
+def test_third_omission_only_holds_connected_groups_and_can_resume(settings, monkeypatch, independent):
+    from fastapi.testclient import TestClient
+    from serein import work_tasks
+    from serein.api.http import create_app
+
+    # The same prior material is explicitly adopted on two later days. This
+    # exercises the real per-source counter without fabricating old receipts.
+    clock = datetime(2026, 1, 1, 12, tzinfo=p.TZ)
+    new_batch = p.new_batch
+    monkeypatch.setattr(p, 'new_batch', lambda database, include_recent, **kwargs:
+                        new_batch(database, include_recent, clock=clock, **kwargs))
+    save_settings(settings.database, {'models': [{'id': 'mock', 'model': 'mock',
+        'base_url': 'https://synthetic.invalid/v1'}], 'assignments': {role: 'mock' for role in p.ROLES}})
+    client = TestClient(create_app(settings, token='synthetic', live=True),
+                        headers={'Authorization': 'Bearer synthetic'})
+    repair = False
+    writers = []
+
+    async def complete(model, payload, **kwargs):
+        with Store(settings.database, read_only=True) as store:
+            request = json.loads(store.conn.execute('SELECT request_json FROM pipeline_jobs '
+                'WHERE output_json IS NULL ORDER BY rowid DESC LIMIT 1').fetchone()[0])
+        role = request['role']
+        output = output_for(role, request)
+        if role == 'track_router' and len(request['messages']) > 2:
+            for row in output['message_assignments']:
+                source = row['source_message_id']
+                if source == 6:
+                    row.update(routing_role='bridge', context_track_refs=['new:1'])
+                if source >= 7:
+                    row['primary_track_ref'] = 'new:1' if source <= 8 else 'new:2'
+            for i in range(1, 3 if independent else 2):
+                output['track_updates'].append({**output['track_updates'][0],
+                    'track_ref': f'new:{i}', 'subject': f'Other plan {i}'})
+        if role == 'event_curator':
+            first = min(m['id'] for m in request['component']['messages'])
+            if first == 1:
+                output['events'][0]['owned_unit_roots'].pop()
+            if first in (3, 5):
+                if not request.get('context_read'):
+                    output = {'context_request': {'pending_material_id': 1, 'reason': 'continue_pending'}}
+                else:
+                    output['adopt_pending_material_ids'] = [1]
+                    if repair:
+                        output['events'][0]['owned_unit_roots'] += [1, 2]
+        if role == 'event_writer':
+            writers.append(set(request['event']['source_message_ids']))
+        return {'choices': [{'message': {'content': json.dumps(output)}}]}
+
+    monkeypatch.setattr('serein.model_runtime.complete', complete)
+
+    def advance():
+        queued = client.post('/v1/pipeline/next', json={'include_recent': True}).json()
+        return asyncio.run(work_tasks.execute(settings.database, 'pipeline',
+            lambda: work_tasks.work(settings, 'pipeline', {'include_recent': True}), queued_id=queued['run_id']))
+
+    for number in (1, 2):
+        ingest(settings, number)
+        assert advance()['events'] == 0
+        clock += timedelta(days=1)
+    for number in range(3, 6 if independent else 5):
+        ingest(settings, number)
+    with Store(settings.database) as store:
+        for key in range(7, 11 if independent else 9):
+            store.conn.execute('UPDATE raw_events SET created_at=? WHERE id=?',
+                               (f'2025-01-03T00:0{key-5}:00Z', key))
+
+    result = advance()
+    if not independent:
+        assert result['events'] == 0 and not writers
+        with Store(settings.database, read_only=True) as store:
+            held = p.pending_materials.entries(store.conn)[0]
+            assert held['batch_status'] == 'waiting_materials' and held['source_ids'] == [5, 6, 7, 8]
+            assert not store.conn.execute('SELECT 1 FROM raw_processing').fetchone()
+        repair = True
+        assert client.post('/v1/pipeline/retry-batch', json={'batch_id': held['batch_id']}).json()['status'] == 'resumed'
+        assert advance()['events'] == 2
+        return
+    assert result['events'] == 1
+    assert writers == [{9, 10}]
+    assert {row['reason'] for row in result['curator_omission_deferrals']} == {
+        'curator_omitted', 'curator_omission_dependency'}
+    with Store(settings.database, read_only=True) as store:
+        items = p.pending_materials.entries(store.conn)
+        assert {tuple(x['source_ids']) for x in items if x['status'] == 'open'} == {(1, 2), (3, 4), (5, 6, 7, 8)}
+        pending = next(x for x in items if 5 in x['source_ids'])
+        assert '三轮' in pending['reason']
+        assert [r[0] for r in store.conn.execute('SELECT raw_id FROM raw_processing ORDER BY raw_id')] == [9, 10]
+        original = store.conn.execute('SELECT item_id FROM fact_events').fetchone()[0]
+    assert advance()['events'] == 0
+    repair = True
+    assert client.post('/v1/pipeline/resume-pending', json={'pending_id': pending['id']}).json()['status'] == 'resumed'
+    assert advance()['events'] == 2
+    assert advance()['events'] == 0
+    assert writers.count({9, 10}) == 1
+    with Store(settings.database, read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_events').fetchone()[0] == 10
+        assert {r[0] for r in store.conn.execute("SELECT raw_id FROM raw_processing WHERE outcome='settled'")} == {1,2,5,6,7,8,9,10}
+        assert [x['source_ids'] for x in p.pending_materials.entries(store.conn) if x['status']=='open'] == [[3,4]]
+        events = {r[0] for r in store.conn.execute("SELECT item_id FROM fact_events WHERE status='active'")}
+        assert len(events) == 3 and original in events
+        assert store.conn.execute("SELECT count(*) FROM fact_event_sources WHERE message_id='a3'").fetchone()[0] == 2
+
+
+def test_omission_propagates_through_owned_dependencies_not_a_read_only_catalog():
+    omitted = {'messages': [{'id': 1}]}
+    plan = p.curator_omission_plan(omitted, {'_host_curator_omission': {
+        'missing_source_message_ids': [1], 'base_event_ids': ['old']}})
+    def sibling(key, base=None, adopts=()):
+        component = {'messages': [{'id': key}], 'adopted_pending_ids': list(adopts),
+                     'base_event_candidates': [{'event_id': 'old', 'source_message_ids': [99]}],
+                     'pending_materials': [{'pending_material_id': 8}]}
+        return component, {'events': [{'base_event_ids': [base] if base else []}]}, [('draft', {})]
+    independent = sibling(4)
+    plans = [(omitted, plan, []), sibling(3, adopts=[8]), sibling(2, 'old', [8]), independent]
+    propagated = p.propagate_curator_omission(plans)
+    for _, held, drafts in propagated[1:3]:
+        assert not held['events'] and not drafts
+        assert held['curator_omission_deferrals'][0]['reason'] == 'curator_omission_dependency'
+    assert propagated[-1] == independent
+    assert propagated[1][1]['curator_omission_deferrals'][0]['shared_pending_material_ids'] == [8]
+    assert propagated[2][1]['curator_omission_deferrals'][0]['shared_base_event_ids'] == ['old']
+    # A disposition from the round gate still depends on the reviewed base.
+    gated = {'events': [], '_before_gate': [{'base_event_ids': ['old']}], 'skip_source_message_ids': [5]}
+    held = p.propagate_curator_omission([({'messages': [{'id': 5}]}, gated, []), plans[0]])[0][1]
+    assert not held['skip_source_message_ids'] and held['defer_source_message_ids'] == [5]
+
+
+def test_omitted_extend_keeps_only_the_resolved_base_claim(settings):
+    ingest(settings)
+    asyncio.run(p.advance(settings.database, include_recent=True, runner=synthetic_runner))
+    ingest(settings, 2)
+    async def omit(role, request):
+        output = output_for(role, request)
+        if role == 'event_curator':
+            output['events'][0]['owned_unit_roots'].pop()
+        return output
+    result = asyncio.run(p.advance(settings.database, include_recent=True, runner=omit))
+    with Store(settings.database, read_only=True) as store:
+        base = store.conn.execute("SELECT item_id FROM fact_events WHERE status='active'").fetchone()[0]
+        assert p.pending_materials._reserved_targets(store.conn, result['batch_id']) == {base}
+    ingest(settings, 3)
+    assert asyncio.run(p.advance(settings.database, include_recent=True, runner=synthetic_runner))['status'] == 'retained'
+    with Store(settings.database, read_only=True) as store:
+        assert not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id > 2').fetchone()
+
+
 def test_curator_omission_also_retains_overlapping_bridge_corridor():
     omitted = {'messages': [{'id': 1}, {'id': 2}]}
     shared = {'messages': [{'id': 2}, {'id': 3}]}

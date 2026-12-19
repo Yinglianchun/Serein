@@ -143,7 +143,16 @@ def routes(settings,auth):
     @router.get('/v1/pipeline/pending/{pending_id}')
     def pending_detail(pending_id:int):
         from ..extensions.pipeline_pending import detail
-        return detail(settings.database,pending_id)
+        from ..extensions.pending_resolution import preview
+        item=detail(settings.database,pending_id)
+        if resolution:=preview(settings.database,item):
+            item['resolution']=resolution
+        return item
+
+    @router.post('/v1/pipeline/resolve-pending')
+    def resolve_pending(body:dict):
+        from ..extensions.pending_resolution import resolve
+        return resolve(settings.database,body.get('pending_id'),body.get('revision'),body.get('confirm'))
 
     @router.post('/v1/pipeline/resume-pending')
     async def resume_pending(body:dict):

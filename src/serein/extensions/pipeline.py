@@ -779,40 +779,64 @@ def bridge_only_skip_plan(component):
 
 def curator_omission_plan(component,output):
     stable_ids=sorted({int(item['id']) for item in component.get('messages') or []})
-    missing=output['_host_curator_omission']['missing_source_message_ids']
+    receipt=output['_host_curator_omission']
+    missing=receipt['missing_source_message_ids']
     if not missing or not set(missing).issubset(stable_ids):
         raise ValueError('Host Curator omission record is outside its frozen stable sources')
+    entry={'reason':'curator_omitted','missing_source_message_ids':missing}
+    if receipt.get('base_event_ids'):entry['base_event_ids']=receipt['base_event_ids']
+    return _deferred_review(stable_ids,entry)
+
+
+def _deferred_review(stable_ids,entry):
     return {'events':[],'skip_source_message_ids':[],'defer_source_message_ids':stable_ids,
-            'hard_skips':[], 'curator_omission_deferrals':[
-                {'reason':'curator_omitted','missing_source_message_ids':missing,
-                 'deferred_source_message_ids':stable_ids}]}
+            'hard_skips':[], 'curator_omission_deferrals':[{**entry,'deferred_source_message_ids':stable_ids}]}
+
+
+def _review_links(component,plan):
+    # Reading a catalog or seeing a candidate does not confer ownership.
+    sources={m['id'] for m in component['messages']}
+    reviewed=plan.get('_before_gate',plan['events'])
+    sources.update(i for e in reviewed for i in e.get('source_message_ids',[]))
+    bases={base for e in reviewed for base in e.get('base_event_ids',[])}
+    bases.update(e['capacity_recovery']['base_event_id'] for e in reviewed if e.get('capacity_recovery'))
+    bases.update(base for row in plan.get('hard_skips',[]) for base in row.get('active_base_event_ids',[]))
+    bases.update(base for row in plan.get('curator_omission_deferrals',[]) for base in row.get('base_event_ids',[]))
+    for candidate in component.get('base_event_candidates',[]):
+        if candidate['event_id'] in bases:sources.update(candidate['source_message_ids'])
+    return ({('source',i) for i in sources} | {('base',i) for i in bases} |
+            {('pending',i) for i in component.get('adopted_pending_ids',[])})
 
 
 def propagate_curator_omission(plans):
-    deferred={source_id for _,plan,_ in plans for entry in plan.get('curator_omission_deferrals',[])
-              for source_id in entry['deferred_source_message_ids']}
-    if not deferred:return plans
+    if not any(plan.get('curator_omission_deferrals') for _,plan,_ in plans):return plans
     plans=list(plans)
+    links=[_review_links(component,plan) for component,plan,_ in plans]
+    deferred={link for group,(_,plan,_) in zip(links,plans) if plan.get('curator_omission_deferrals') for link in group}
     changed=True
     while changed:
         changed=False
         for index,(component,plan,_) in enumerate(plans):
             if plan.get('curator_omission_deferrals'):
                 continue
-            stable_ids={int(item['id']) for item in component.get('messages') or []}
-            shared=stable_ids.intersection(deferred)
+            shared=links[index] & deferred
             if not shared:
                 continue
-            replacement=curator_omission_plan(component,{'_host_curator_omission':{
-                'missing_source_message_ids':sorted(shared)}})
-            replacement['curator_omission_deferrals'][0]['reason']='curator_omission_dependency'
+            stable_ids=sorted({m['id'] for m in component['messages']})
+            entry={'reason':'curator_omission_dependency',
+                   'missing_source_message_ids':[i for i in stable_ids if ('source',i) in shared]}
+            for key,field in (('base','shared_base_event_ids'),('pending','shared_pending_material_ids')):
+                ids=sorted(i for kind,i in shared if kind==key)
+                if ids:entry[field]=ids
+            replacement=_deferred_review(stable_ids,entry)
             plans[index]=(component,replacement,[])
-            deferred.update(stable_ids)
+            deferred.update(links[index])
             changed=True
     return plans
 
 
 def pause_repeated_curator_omission(database,batch,component,output):
+    """Describe the local pause. Only settlement may decide which groups it covers."""
     stable_ids={int(item['id']) for item in component.get('messages') or []}
     with Store(database,read_only=True) as store:
         rows=store.conn.execute(
@@ -828,14 +852,8 @@ def pause_repeated_curator_omission(database,batch,component,output):
     prior=max((len(days) for days in rounds.values()),default=0)
     if prior<2:return
     missing=output['_host_curator_omission']['missing_source_message_ids']
-    reason=f'Curator 在同一审阅范围累计三轮漏项，本轮遗漏原话 {missing}；已暂停，请检查模型输出后重试此批次'
-    result={'status':'paused','batch_id':batch['id'],'reason':reason,'failures':prior+1,
-            'job_id':output['_host_curator_omission']['job_id'],
-            'curator_omission_source_message_ids':missing}
-    with Store(database) as store,store.transaction(immediate=True):
-        store.conn.execute("UPDATE pipeline_batches SET status='paused_failure',result_json=? WHERE id=?",
-                           (encode(result),batch['id']))
-    raise PausedBatch(reason)
+    return {'reason':f'Curator 在同一审阅范围累计三轮漏项，本轮遗漏原话 {missing}。相关材料已暂停，请检查输出后从待办继续。',
+            'failures':prior+1,'job_id':output['_host_curator_omission']['job_id']}
 
 
 def routing_units(messages,assignments):
@@ -1245,6 +1263,8 @@ def accept_curator_omission(database,job_id,error,previous_output,frozen_request
         if request['role']!='event_curator' or not missing or not set(missing).issubset(stable_ids):
             raise ValueError('Host Curator omission record is outside its frozen stable sources')
         output={'_host_curator_omission':{'job_id':job_id,'missing_source_message_ids':missing}}
+        if error.selected_base_ids:
+            output['_host_curator_omission']['base_event_ids']=error.selected_base_ids
         if component.get('adopted_pending_ids'):
             output['_host_curator_omission']['adopt_pending_material_ids']=component['adopted_pending_ids']
         if row['output_json'] and row['output_json']!=encode(output):
@@ -1356,7 +1376,11 @@ def retry_batch(database,batch_id):
         if parent:
             from .pipeline_groups import retry_parent
             return retry_parent(database,batch_id)
-        retained=store.conn.execute("SELECT id FROM pipeline_pending_materials WHERE batch_id=? AND status='open' AND EXISTS (SELECT 1 FROM pipeline_batches WHERE id=? AND status='waiting_materials')",(batch_id,batch_id)).fetchone()
+        retained=store.conn.execute("""SELECT pm.id FROM pipeline_pending_materials pm
+            JOIN pipeline_batches b ON b.id=pm.batch_id WHERE pm.batch_id=? AND pm.status='open'
+            AND (b.status='waiting_materials' OR (b.status='done' AND EXISTS (
+                SELECT 1 FROM json_each(b.result_json,'$.curator_omission_deferrals') d
+                WHERE json_extract(d.value,'$.pause') IS NOT NULL)))""",(batch_id,)).fetchone()
     if retained:return pending_materials.resume(database,retained['id'])
     with Store(database) as store,store.transaction(immediate=True):
         row=store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(batch_id,)).fetchone()
@@ -1794,6 +1818,7 @@ def settle(database,batch,data,routed,plans):
         pending_materials.finish_adoptions(conn,plans,processed,saved_ids)
         if remaining:
             reasons = [f'本轮尚有 {len(remaining)} 条原话未结算']
+            reasons.extend(row['pause']['reason'] for row in result['curator_omission_deferrals'] if row.get('pause'))
             if remaining & deferred:
                 reasons.append(f'{len(remaining & deferred)} 条原话在切分阶段暂缓')
             for _,plan,_ in plans:
@@ -2023,6 +2048,7 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
                 raise RoutingRecoveryError('frozen components disagree with routing snapshot')
         if pipeline_groups.freeze(database,batch,data):
             return await pipeline_groups.advance(database,batch,data,runner)
+        pause=None
         for index,component in enumerate(data['components']):
             if component.get('base_event_candidate_overflow'):
                 plans.append((component,overflow_plan(component),[]))
@@ -2051,7 +2077,10 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
             component=pending_materials.adopted_component(component,output.get('_host_curator_omission',output))
             if '_host_curator_omission' in output:
                 plan=curator_omission_plan(component,output)
-                pause_repeated_curator_omission(database,batch,component,output)
+                repeated=pause_repeated_curator_omission(database,batch,component,output)
+                if repeated:
+                    plan['curator_omission_deferrals'][0]['pause']=repeated
+                    pause=pause or repeated
                 plans.append((component,plan,[]))
                 continue
             # job() restores its frozen request on resume; use that contract,
@@ -2062,7 +2091,15 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
                 persist_transcriptions(database,component['curator_image_transcriptions'])
             plan=latest.normalize_event_curator_output(decision(output),component);event_results=[]
             from .pipeline_admission import apply_gate
+            reviewed=plan['events']
             plan=apply_gate(plan,component)
+            # A gate disposition cannot erase a dependency on a held predecessor.
+            if len(reviewed)!=len(plan['events']):plan['_before_gate']=reviewed
+            # A later component can add a dependency on an earlier one. Keep
+            # the original plan for the final closure, but avoid a known-held Writer.
+            if pause and propagate_curator_omission([*plans,(component,plan,[])])[-1][1].get('curator_omission_deferrals'):
+                plans.append((component,plan,[]))
+                continue
             rewrite_ids={sid for event in plan['events'] if event['action'] in ('rewrite','merge')
                          for sid in event['source_message_ids']}
             if rewrite_ids:
@@ -2093,7 +2130,11 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
                 written['curator_image_transcriptions']=request.get('curator_image_transcriptions',[])
                 event_results.append((event,written))
             plans.append((component,plan,event_results))
-        return settle(database,batch,data,routed,propagate_curator_omission(plans))
+        plans=propagate_curator_omission(plans)
+        if pause and all(plan.get('curator_omission_deferrals') for _,plan,_ in plans):
+            # No independent settlement. Keep the original batch and retry path.
+            return pending_materials.park(database,batch,pause['reason'],group_local_failure=True,omission_pause=pause)
+        return settle(database,batch,data,routed,plans)
     except PausedBatch as error:
         with Store(database,read_only=True) as store:
             reason=json.loads(store.conn.execute('SELECT result_json FROM pipeline_batches WHERE id=?',(batch['id'],)).fetchone()[0]).get('reason','模型重试耗尽')

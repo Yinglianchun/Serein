@@ -274,6 +274,42 @@ def canonicalize_curator_review(review: Any) -> Any:
         normalized['dispositions'] = rows
     return normalized
 
+
+def _joint_boundary_pairs(events, component):
+    """Only exempt two single-Track activities joined through a third Track."""
+    neighbours = {}
+
+    def connect(left, right):
+        if left and right:
+            neighbours.setdefault(left, set()).add(right)
+            neighbours.setdefault(right, set()).add(left)
+
+    for pair in component['continuity_pairs']:
+        connect(pair.get('left_track_id'), pair.get('right_track_id'))
+    # bounded_components records the joins needed to form a group, so a
+    # direct edge closing a triangle can be present only in the Router data.
+    units = {u['unit_root_message_id']: u for u in component.get('memberships') or []}
+    stable = {m['id'] for m in component.get('messages') or []}
+    for edge in component.get('context_edges') or []:
+        unit = units.get(edge['unit_root_message_id'])
+        if (unit and unit.get('routing_role') == 'bridge' and edge.get('relation') == 'bridge'
+                and set(unit.get('source_message_ids') or [unit['unit_root_message_id']]) <= stable):
+            connect(unit['track_id'], edge['track_id'])
+
+    primary = {i: u.get('track_id') for u in units.values() if u.get('routing_role') != 'bridge'
+               for i in u.get('source_message_ids') or [u['unit_root_message_id']]}
+    owned = [{b['source_message_id'] for b in event['source_bindings']} for event in events]
+    for i, (left, right) in enumerate(zip(events, events[1:])):
+        a, b = left['primary_track_id'], right['primary_track_id']
+        left_links, right_links = neighbours.get(a, set()), neighbours.get(b, set())
+        if (a != b and b not in left_links and left_links & right_links
+                and owned[i].isdisjoint(owned[i + 1])
+                and all(primary.get(mid, track) == track
+                        for track, ids in ((a, owned[i]), (b, owned[i + 1])) for mid in ids)):
+            continue
+        yield i, i + 1
+
+
 def curator_receipt_errors(review: Any, plan: dict, component: dict) -> list[str]:
     errors: list[str] = []
     required = {'events', 'boundaries', 'dispositions'}
@@ -293,10 +329,14 @@ def curator_receipt_errors(review: Any, plan: dict, component: dict) -> list[str
     by_track: dict[str, list[int]] = {}
     for index, event in enumerate(events):
         by_track.setdefault(event['primary_track_id'], []).append(index)
-    pairs = {(left, right) for indexes in by_track.values()
-             for left, right in zip(indexes, indexes[1:])}
+    required_pairs = {(left, right) for indexes in by_track.values()
+                      for left, right in zip(indexes, indexes[1:])}
+    allowed_pairs = required_pairs.copy()
     if component.get('continuity_pairs'):
-        pairs.update((left, left + 1) for left in range(len(events) - 1))
+        # A complete receipt from an earlier prompt remains valid. Check all
+        # evidence actually supplied, even where adjacency alone is optional.
+        allowed_pairs.update((left, left + 1) for left in range(len(events) - 1))
+        required_pairs.update(_joint_boundary_pairs(events, component))
     transcriptions: dict[int, list[str]] = {}
     for item in component.get('curator_image_transcriptions') or []:
         if item.get('evidence_role') in (None, 'owned') and type(item.get('source_message_id')) is int:
@@ -310,7 +350,7 @@ def curator_receipt_errors(review: Any, plan: dict, component: dict) -> list[str
             errors.append('decision_review.boundaries 格式无效')
             continue
         pair = row['left_event_index'], row['right_event_index']
-        if type(pair[0]) is not int or type(pair[1]) is not int or pair not in pairs or pair in seen_pairs or not isinstance(row['reason'], str) or not row['reason'].strip():
+        if type(pair[0]) is not int or type(pair[1]) is not int or pair not in allowed_pairs or pair in seen_pairs or not isinstance(row['reason'], str) or not row['reason'].strip():
             errors.append('decision_review.boundaries 不是相邻 Event 或缺少理由')
             continue
         seen_pairs.add(pair)
@@ -355,7 +395,7 @@ def curator_receipt_errors(review: Any, plan: dict, component: dict) -> list[str
                     errors.append('boundary 引文须来自一侧独占的 owned 原文，或共享 bridge 中仅一侧 main/mixed 保留的逐字片段；不要改动完整 bridge 归属')
         if witnessed != {0, 1}:
             errors.append('decision_review.boundaries 缺少双方独占原文或各自实质保留的 bridge 引文')
-    if seen_pairs != pairs:
+    if not required_pairs.issubset(seen_pairs):
         errors.append('decision_review.boundaries 未覆盖全部相邻边界')
     memberships = {item['unit_root_message_id']: set(item['source_message_ids']) for item in component.get('memberships') or []}
     parked = set(component.get('parked_context_source_ids') or [])

@@ -772,6 +772,216 @@ def test_http_pending_auth_resume_and_busy_lease(settings):
     assert client.post('/v1/pipeline/resume-pending',json={'pending_id':item['id']}).json()['status']=='resumed'
 
 
+def resolution_client(settings):
+    from fastapi.testclient import TestClient
+    from serein.api.http import create_app
+    return TestClient(create_app(settings,token='synthetic',live=True),
+                      headers={'Authorization':'Bearer synthetic'})
+
+
+def stale_adoption(settings):
+    item=retained(settings)
+    ingest(settings,2)
+    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=adopting()))
+    assert result['events']==1 and result['processed_originals']==4
+    with Store(settings.database) as store:
+        closed=pending.entries(store.conn)[0]
+        assert closed['status']=='resolved' and len(closed['resolved_event_ids'])==1
+        # Simulate an old open row. Keep the actual later settlement and all receipts.
+        store.conn.execute("UPDATE pipeline_pending_materials SET status='open',resolved_event_ids_json='[]'")
+        store.conn.execute("UPDATE pipeline_batches SET input_json=json_set(input_json,'$.runtime_revision','old') WHERE id=?",
+                           (item['batch_id'],))
+    return closed
+
+
+def resolution_snapshot(settings):
+    with Store(settings.database,read_only=True) as store:
+        return {t:[tuple(r) for r in store.conn.execute('SELECT * FROM '+t+' ORDER BY rowid')]
+                for t in ('raw_events','raw_processing','fact_events','fact_event_sources',
+                          'fact_event_settlement_operations','pipeline_event_details','pipeline_jobs',
+                          'pipeline_attempts','pipeline_batches','pipeline_routes','background_state')}
+
+
+def test_verified_pending_closure_is_explicit_and_does_not_rerun_a_stale_plan(settings):
+    item=stale_adoption(settings)
+    client=resolution_client(settings)
+    for replan,reason in [(False,'版本已变化'),(True,'原话已结算')]:
+        error=client.post('/v1/pipeline/resume-pending',json={'pending_id':item['id'],'replan':replan})
+        assert error.status_code==400 and reason in error.json()['detail']
+    assert client.post('/v1/pipeline/recovery-preview',json={'batch_id':item['batch_id']}).status_code==400
+    before=resolution_snapshot(settings)
+    detail=client.get(f"/v1/pipeline/pending/{item['id']}").json()
+    proof=detail['resolution']
+    assert (proof['settled'],proof['skipped'],proof['manual_skip'])==(2,0,0)
+    assert proof['event_ids']==item['resolved_event_ids']
+    target='/v1/pipeline/resolve-pending'
+    body={'pending_id':item['id'],'revision':proof['revision']}
+    assert client.post(target,json=body).status_code==400
+    body['confirm']='RESOLVE_PROCESSED_PENDING'
+    assert client.post(target,json=body,headers={'Authorization':''}).status_code==401
+    assert client.post(target,json=dict(body,pending_id=True)).status_code==400
+    assert client.post(target,json=dict(body,revision='stale')).status_code==400
+    assert client.get('/v1/pipeline/status').json()['pending_materials'][0]['status']=='open'
+    response=client.post(target,json=body)
+    assert response.status_code==200 and response.json()['status']=='resolved'
+    assert client.post(target,json=body).status_code==400
+    assert resolution_snapshot(settings)==before
+    after=client.get('/v1/pipeline/status').json()['pending_materials'][0]
+    assert after['status']=='resolved' and after['resolved_event_ids']==item['resolved_event_ids']
+    assert after['source_ids']==item['source_ids'] and after['reason']==item['reason']
+
+
+@pytest.mark.parametrize('mode',['settled','skipped','manual_skip','mixed'])
+def test_pending_resolution_uses_frozen_replan_or_manual_receipt(settings,mode):
+    client=resolution_client(settings)
+    if mode=='manual_skip':
+        from test_pipeline_batch_recovery import failed
+        original=failed(settings,tail=True)
+        result=client.post('/v1/pipeline/skip-batch',json={'batch_id':original,'confirm':'SKIP_PIPELINE_BATCH'})
+        assert result.json()['skipped_originals']==8
+    else:
+        if mode=='mixed':
+            ingest(settings);ingest(settings,2)
+            with Store(settings.database) as store:
+                store.conn.execute("UPDATE raw_events SET created_at=replace(created_at,'01-02T00:0','01-01T00:1') WHERE id>=3")
+            original=asyncio.run(p.advance(settings.database,include_recent=True,runner=insufficient))['batch_id']
+        else:
+            original=retained(settings)['batch_id']
+        assert client.post('/v1/pipeline/resume-pending',json={'pending_id':1,'replan':True}).json()['status']=='resumed'
+        async def run(role,request):
+            if role!='event_curator' or mode=='settled':return output_for(role,request)
+            out=output_for(role,request)
+            roots=[3,4] if mode=='mixed' else [1,2]
+            if mode=='mixed':out['events'][0]['owned_unit_roots']=[1,2]
+            else:out['events']=[];out['decision_review']['events']=[]
+            out['skip_unit_roots']=roots
+            out['decision_review']['dispositions']=[{'disposition':'skip','unit_roots':roots,
+                                                     'reason':'background only','parked_source_message_ids':[]}]
+            return out
+        result=asyncio.run(p.advance(settings.database,include_recent=True,runner=run))
+        assert result['processed_originals']==(4 if mode=='mixed' else 2)
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE pipeline_pending_materials SET status='open',batch_id=?,resolved_event_ids_json='[]'",(original,))
+    p.initialize(settings.database)  # done producers may have only the compact Router frame
+    before=resolution_snapshot(settings)
+    detail=client.get('/v1/pipeline/pending/1').json()
+    proof=detail['resolution']
+    expected={'settled':(2,0,0),'skipped':(0,2,0),'manual_skip':(0,0,8),'mixed':(2,2,0)}
+    assert (proof['settled'],proof['skipped'],proof['manual_skip'])==expected[mode]
+    assert bool(proof['event_ids'])==(mode in ('settled','mixed'))
+    result=client.post('/v1/pipeline/resolve-pending',json={'pending_id':1,'revision':proof['revision'],
+                                                          'confirm':'RESOLVE_PROCESSED_PENDING'})
+    assert result.status_code==200 and resolution_snapshot(settings)==before
+    closed=client.get('/v1/pipeline/status').json()['pending_materials'][0]
+    assert closed['status']==('resolved_skipped' if mode=='manual_skip' else 'resolved')
+    assert closed['resolved_event_ids']==proof['event_ids']
+    if mode!='settled':
+        # An outcome plus a count without the original authorization is insufficient.
+        with Store(settings.database) as store:
+            store.conn.execute("UPDATE pipeline_pending_materials SET status='open'")
+            if mode=='manual_skip':
+                assert not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=9').fetchone()
+                store.conn.execute("UPDATE pipeline_batches SET result_json=json_remove(result_json,'$.source_message_ids') WHERE id=?",(original,))
+            else:
+                store.conn.execute("UPDATE pipeline_jobs SET output_json=NULL WHERE role LIKE 'event_curator:%'")
+        assert 'resolution' not in client.get('/v1/pipeline/pending/1').json()
+
+
+@pytest.mark.parametrize('change',[
+    "DELETE FROM raw_processing WHERE raw_id=1",
+    "DELETE FROM raw_events WHERE id=1",
+    "UPDATE raw_events SET text='changed' WHERE id=1",
+    "UPDATE raw_events SET metadata_json='{\"changed\":true}' WHERE id=1",
+    "UPDATE raw_processing SET outcome='archived_only'",
+    "UPDATE raw_processing SET outcome='auto_boundary'",
+    "UPDATE raw_processing SET outcome='skipped'",
+    "UPDATE raw_processing SET outcome='manual_skip'",
+    "UPDATE raw_processing SET operation_id='other'",
+    "UPDATE pipeline_pending_materials SET source_ids_json='[1,1,2]'",
+    "UPDATE pipeline_pending_materials SET source_ids_json='[1]'",
+    "UPDATE pipeline_pending_materials SET scope='other'",
+    "UPDATE pipeline_batches SET input_json=json_set(input_json,'$.routing_messages[0].id',2)",
+    "UPDATE pipeline_batches SET status='pending' WHERE id=(SELECT batch_id FROM pipeline_pending_materials)",
+    "UPDATE pipeline_pending_materials SET status='running'",
+    "UPDATE pipeline_jobs SET output_json='{}' WHERE role='event_curator:0:context'",
+    "UPDATE pipeline_event_details SET details_json='{}'",
+    "UPDATE fact_event_sources SET content='changed' WHERE message_id='u1'",
+    "DELETE FROM fact_event_sources WHERE message_id='a1'",
+    "UPDATE fact_event_settlement_operations SET result_json='{}'",
+    "UPDATE fact_event_settlement_operations SET result_json='invalid'",
+    """UPDATE fact_event_settlement_operations SET result_json=json_insert(result_json,'$.items[0].source_refs[#]',
+        json_extract(result_json,'$.items[0].source_refs[0]'))""",
+    "UPDATE fact_event_settlement_operations SET result_json=json_set(result_json,'$.items[0].origin_id','other')",
+    """INSERT INTO pipeline_pending_materials(batch_id,scope,status,kind,source_ids_json,reason,updated_at)
+       SELECT operation_id,scope,'running','writing','[1,2]','already reserved','now'
+       FROM raw_processing,pipeline_pending_materials WHERE raw_id=1""",
+])
+def test_pending_resolution_refuses_changed_ambiguous_or_claimed_sources(settings,change):
+    stale_adoption(settings)
+    client=resolution_client(settings)
+    path='/v1/pipeline/pending/1'
+    proof=client.get(path).json()['resolution']
+    with Store(settings.database) as store:store.conn.execute(change)
+    before=resolution_snapshot(settings)
+    assert 'resolution' not in client.get(path).json()
+    response=client.post('/v1/pipeline/resolve-pending',json={'pending_id':1,'revision':proof['revision'],
+                                                            'confirm':'RESOLVE_PROCESSED_PENDING'})
+    assert response.status_code==400 and resolution_snapshot(settings)==before
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute("SELECT status FROM pipeline_pending_materials WHERE id=1").fetchone()[0] in ('open','running')
+
+
+def test_pending_resolution_rechecks_revision_and_pipeline_lease(settings):
+    from serein.work_tasks import enqueue
+    stale_adoption(settings)
+    client=resolution_client(settings)
+    def confirm():
+        return {'pending_id':1,'revision':client.get('/v1/pipeline/pending/1').json()['resolution']['revision'],
+                'confirm':'RESOLVE_PROCESSED_PENDING'}
+    old=confirm()
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE pipeline_pending_materials SET updated_at='changed'")
+    assert client.post('/v1/pipeline/resolve-pending',json=old).status_code==400
+    current=confirm()
+    assert current!=old
+    assert enqueue(settings.database,'pipeline')['status']=='queued'
+    before=resolution_snapshot(settings)
+    assert client.post('/v1/pipeline/resolve-pending',json=current).status_code==400
+    assert resolution_snapshot(settings)==before and confirm()==current
+
+
+def test_pending_resolution_preserves_another_curators_frozen_read(settings):
+    stale_adoption(settings)
+    client=resolution_client(settings)
+    path='/v1/pipeline/pending/1'
+    proof=client.get(path).json()['resolution']
+    with Store(settings.database) as store:
+        store.conn.execute("""INSERT INTO pipeline_batches(id,scope,input_json,status)
+            SELECT 'other',scope,'{}','pending' FROM pipeline_pending_materials""")
+        store.conn.execute("""INSERT INTO pipeline_jobs SELECT 'other:curator','other',role,request_json,output_json
+            FROM pipeline_jobs WHERE json_extract(output_json,'$.context_request.pending_material_id')=1""")
+    assert 'resolution' not in client.get(path).json()
+    assert client.post('/v1/pipeline/resolve-pending',json={'pending_id':1,'revision':proof['revision'],
+        'confirm':'RESOLVE_PROCESSED_PENDING'}).status_code==400
+
+
+def test_pending_resolution_only_one_concurrent_confirmation_succeeds(settings):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    stale_adoption(settings)
+    clients=[resolution_client(settings) for _ in range(2)]
+    proof=clients[0].get('/v1/pipeline/pending/1').json()['resolution']
+    barrier=Barrier(2)
+    def confirm(client):
+        barrier.wait(timeout=10)
+        return client.post('/v1/pipeline/resolve-pending',json={'pending_id':1,'revision':proof['revision'],
+                                                            'confirm':'RESOLVE_PROCESSED_PENDING'}).status_code
+    before=resolution_snapshot(settings)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(confirm,clients))==[200,400]
+    assert resolution_snapshot(settings)==before
+
+
 def test_lowering_input_target_cannot_retire_an_explicitly_resumed_frame(settings):
     ingest(settings);ingest(settings,2)
     with Store(settings.database) as store:

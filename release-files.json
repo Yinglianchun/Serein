@@ -198,6 +198,7 @@
   "src/serein/extensions/narrative_authoring.py",
   "src/serein/extensions/narrative_tools.py",
   "src/serein/extensions/optional.py",
+  "src/serein/extensions/pending_resolution.py",
   "src/serein/extensions/pipeline.py",
   "src/serein/extensions/pipeline_config.py",
   "src/serein/extensions/pipeline_images.py",
