@@ -9,6 +9,7 @@ from .core.store import Store, encode, is_sqlite_busy
 
 ACTIVE=ContextVar('serein_work',default=None)
 LEASE_SECONDS=60
+INTERRUPTED_FILE_NOTE='整理中断，请重新点击“仅整理此文件”。'
 
 
 def _get(store,key):
@@ -31,7 +32,7 @@ def status(database,key):
         value=_recover(_get(store,key))
         if value['status']=='interrupted':
             if key=='pipeline' and (upload_id:=value.get('arguments',{}).get('upload_id')):
-                _file_note(store,upload_id,'整理中断，请重新点击“仅整理此文件”。')
+                _file_note(store,upload_id,INTERRUPTED_FILE_NOTE)
             _save(store,key,value)
         return value
 
@@ -343,12 +344,34 @@ async def work(settings,key,arguments):
         if status(settings.database,key).get('stop_requested'):return {**result,'status':'paused'}
 
 
+_WAITING_FILE = """FROM background_state WHERE name='work:pipeline'
+    AND (json_extract(value_json,'$.status')='interrupted' OR
+         (json_extract(value_json,'$.status')='running' AND json_extract(value_json,'$.lease_until')<?))
+    AND NOT COALESCE(json_extract(value_json,'$.stop_requested'),0)
+    AND json_extract(value_json,'$.arguments.upload_id')<>json_extract(value_json,'$.file_queue[0].upload_id')
+    AND length(json_extract(value_json,'$.file_queue[0].upload_id'))>0"""
+
+
+def _recover_waiting_file(database):
+    """Only the next distinct file was queued but never claimed. Leave the interrupted one for manual resume."""
+    with Store(database) as store,store.transaction(immediate=True):
+        # A renewed lease, a pause or another worker taking the file wins.
+        row=store.conn.execute('SELECT value_json '+_WAITING_FILE,(time.time(),)).fetchone()
+        if not row:return
+        value=json.loads(row[0])
+        value.pop('followup_arguments',None)
+        _finish_file(store,value,{'status':'interrupted','note':INTERRUPTED_FILE_NOTE})
+        _save(store,'pipeline',value)
+
+
 def poll_work(database):
     with Store(database, read_only=True) as store:
         needs_recovery = store.conn.execute('SELECT 1 ' + _RECOVERABLE_IMAGES + ' LIMIT 1', (time.time(),)).fetchone()
         if needs_recovery:
             # Recheck under the write lock: another worker may have renewed the lease.
             recover_image_work(database)
+        if store.conn.execute('SELECT 1 '+_WAITING_FILE,(time.time(),)).fetchone():
+            _recover_waiting_file(database)
         return [json.loads(row[0]) for row in store.conn.execute(
             "SELECT value_json FROM background_state WHERE name LIKE 'work:%' AND json_extract(value_json,'$.status')='queued'")]
 
