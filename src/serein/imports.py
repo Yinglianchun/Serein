@@ -57,6 +57,51 @@ def markdown_messages(text,names):
     return result
 
 
+def aru_markdown(text):
+    """An Aru export marks each turn with a rule and a dated speaker heading."""
+    text=text.replace('\r\n','\n')
+    header=re.match(r'# ([^\n]*)\n(?:[ \t]*\n)*> 由 Aru 导出于[:：][^\n]*(?:\n|$)',text)
+    if not header:return None
+    lines=text[header.end():].split('\n')
+    messages=[];start=0;fence=None
+    def finish(end):
+        # Drop only Aru's separator lines, retaining indentation and Markdown.
+        if start<end and lines[end-1]=='':end-=1
+        messages[-1]['content']='\n'.join(lines[start:end])
+    for i,line in enumerate(lines):
+        if fence:
+            if line.strip().startswith(fence) and not line.strip().strip(fence[0]):fence=None
+            continue
+        opened=re.match(r' {0,3}(`{3,}|~{3,})',line)
+        if opened:
+            fence=opened[1]
+            continue
+        if re.match(r'> 由 Aru 导出于[:：]',line):
+            raise ValueError('同一文件中有多份 Aru 导出，请按会话分别选择 Markdown 文件')
+        if line!='---':continue
+        j=i+1
+        while j<len(lines) and not lines[j].strip():j+=1
+        if j==len(lines) or not lines[j].startswith('## ') or ' · ' not in lines[j]:continue
+        speaker,_,sent=lines[j][3:].rpartition(' · ')
+        speaker=speaker.strip();sent=sent.strip()
+        if not re.match(r'\d{4}-',sent):continue  # Ordinary Markdown subheading.
+        try:
+            if not speaker or 'T' not in sent:raise ValueError
+            datetime.fromisoformat(sent)
+        except ValueError:
+            raise ValueError(f'Aru 第 {len(messages)+1} 条消息缺少发言人或时间格式错误，未开始导入') from None
+        if messages:finish(i)
+        elif any(part.strip() for part in lines[:i]):
+            raise ValueError('Aru 第一条消息前有无法识别的内容，请检查导出格式')
+        role={'你':'user','系统':'system','工具':'tool','system':'system','tool':'tool'}.get(speaker.lower(),'assistant')
+        messages.append({'role':role,'speaker':speaker,'timestamp':sent})
+        start=j+1
+        if start<len(lines) and lines[start]=='':start+=1
+    if not messages:raise ValueError('Aru 导出中找不到带发言人和时间的消息，请检查导出格式')
+    finish(len(lines))
+    return {'title':header[1],'messages':messages}
+
+
 def chatgpt_messages(conversation):
     mapping=conversation['mapping']
     if not isinstance(mapping,dict):raise ValueError('ChatGPT mapping 必须是对象')
@@ -79,6 +124,7 @@ def parse_file(content,filename,names,mode='auto',stamp=None):
     stamp=stamp or now();source_hash=digest(content);warnings=[]
     extension=Path(filename).suffix.lower()
     stripped=content.lstrip('\ufeff \r\n\t')
+    aru=None
     if extension=='.jsonl':
         data=[]
         for number,line in enumerate(content.removeprefix('\ufeff').splitlines(),1):
@@ -90,7 +136,9 @@ def parse_file(content,filename,names,mode='auto',stamp=None):
         try:data=json.loads(stripped)
         except ValueError as exc:raise ValueError('JSON 格式错误：'+str(exc)) from None
     elif extension in ('.md','.txt',''):
-        data={'messages':markdown_messages(content,names)}
+        aru=aru_markdown(stripped)
+        data=aru or {'messages':markdown_messages(content,names)}
+        if aru:warnings.append('Aru 导出没有会话和消息 ID。追加、裁剪或修改后再导入，可能重复归档已有原话。')
     else:raise ValueError('支持 .json、.jsonl、.md、.txt 文件')
     is_operit=isinstance(data,dict) and isinstance(data.get('memories'),list) and (
         'exportDate' in data or 'links' in data or any(isinstance(row,dict) and 'uuid' in row for row in data['memories']))
@@ -137,6 +185,7 @@ def parse_file(content,filename,names,mode='auto',stamp=None):
         if not isinstance(conversation,dict):raise ValueError('对话条目必须是对象')
         if 'mapping' in conversation:messages=chatgpt_messages(conversation);fmt='chatgpt'
         elif 'chat_messages' in conversation:messages=conversation['chat_messages'];fmt='claude'
+        elif conversation is aru:messages=conversation['messages'];fmt='aru'
         elif 'messages' in conversation:messages=conversation['messages'];fmt='sillytavern' if conversation.get('sillytavern') else 'text' if extension in ('.txt','.md') else 'messages'
         elif 'events' in conversation:messages=conversation['events'];fmt='raw'
         else:raise ValueError('无法识别聊天记录，请提供 Claude、ChatGPT、SillyTavern、messages/events 或带角色的文本导出')

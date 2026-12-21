@@ -74,6 +74,56 @@ def test_generic_jsonl_markdown_and_invalid_json():
         parse_file('{"secret":"not a transcript"}','chat.json',NAMES)
 
 
+def aru_export(*turns):
+    header='# 观测日志\n\n> 由 Aru 导出于: 2026-06-10T18:00:00Z\n\n'
+    return header+''.join(f'\n---\n\n## {speaker} · {sent}\n\n{body}\n' for speaker,sent,body in turns)
+
+
+def test_aru_markdown_preserves_dated_roles_and_nested_markdown():
+    body='  初始缩进  \n\n---\n\n## 里程碑 · 进度\n用户：这仍是正文\n```md\n---\n\n## 你 · 2026-05-01T11:00:00Z\n```'
+    content=aru_export(('你','2026-06-01T12:30:00Z',body),('白鹭 · 测试','2026-06-01T20:30:02.012+08:00','🌧️ 保留尾空格  '))
+    data=parse_file('\ufeff'+content.replace('\n','\r\n'),'conversation.md',NAMES)
+    assert data['format']=='aru'
+    a,b=data['entries']
+    assert [(e['role'],e['text']) for e in (a,b)]==[('user',body),('assistant','🌧️ 保留尾空格  ')]
+    assert a['created_at']=='2026-06-01T12:30:00+00:00'
+    assert b['created_at']=='2026-06-01T20:30:02.012000+08:00'
+    assert b['metadata']['conversation_title']=='观测日志'
+    assert b['metadata']['original_message']['speaker']=='白鹭 · 测试'
+    assert b['metadata']['original_timestamp']=='2026-06-01T20:30:02.012+08:00'
+    assert a['session_id']==b['session_id'] and a['source']=='import-aru'
+
+
+def test_aru_marker_required_and_damaged_exports_do_not_become_one_user_message():
+    content=aru_export(('你','2026-05-01T11:00:00Z','问题'),('白鹭','2026-02-30T12:00:00Z','回答'))
+    with pytest.raises(ValueError,match='Aru 第 2 条'):
+        parse_file(content,'conversation.md',NAMES)
+    with pytest.raises(ValueError,match='Aru'):
+        parse_file(aru_export()+'正文','conversation.md',NAMES)
+    with pytest.raises(ValueError,match='多份 Aru'):
+        parse_file(aru_export()+content,'conversation.md',NAMES)
+    plain=parse_file(content.replace('由 Aru 导出于','其他记录'),'conversation.md',NAMES)
+    assert plain['format']=='text' and plain['entries'][0]['text'].startswith('# 观测日志')
+
+
+def test_aru_preview_archive_and_reexport_without_duplicate_originals(settings):
+    sent='2026-06-01T10:30:00Z'
+    content=aru_export(('你',sent,'问题一'),('你',sent,'补充'),('系统',sent,'过滤'),('白鹭',sent,'回答'),('你',sent,''))
+    preview=stage(settings.database,content,'conversation.md','auto',True)
+    assert (preview['format'],preview['sessions'],preview['total'])==('aru',1,3)
+    assert [e['role'] for e in preview['preview']]==['user','user','assistant']
+    assert not preview['tagging'] and any('2 条系统' in warning for warning in preview['warnings'])
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_events').fetchone()[0]==0
+    assert advance_import(settings,preview['id'])['inserted']==3
+    other=stage(settings.database,content.replace('18:00:00','19:00:00'),'again.md','conversation',False)
+    assert advance_import(settings,other['id'])['duplicate']==3
+    with Store(settings.database,read_only=True) as store:
+        rows=store.conn.execute("SELECT text FROM raw_events WHERE source='import-aru' ORDER BY id").fetchall()
+        assert [row['text'] for row in rows]==['问题一','补充','回答']
+    assert asyncio.run(advance(settings.database,include_recent=True))['status']=='current'
+
+
 def sillytavern(count=6,integrity='synthetic-chat'):
     header={'user_name':'Sample User','character_name':'Sample Assistant',
             'chat_metadata':{'integrity':integrity,'variables':{'synthetic':'value'}}}
