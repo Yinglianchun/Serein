@@ -7,7 +7,7 @@ import {AgentGuide} from './AgentGuide.jsx';
 import {PendingMaterials} from './PendingMaterials.jsx';
 import {RecallThresholdSettings} from './RecallThresholdSettings.jsx';
 import {upstreamsForSave} from '../upstreamSecrets.js';
-import {memoryAvailabilitySummary,prepareMemoryIndex,indexSafetySummary,resumeIndex,readIndexStatus} from '../memoryPreparation.js';
+import {memoryAvailabilitySummary,prepareMemoryIndex,canPrepareIndex,indexSafetySummary,resumeIndex,readIndexStatus} from '../memoryPreparation.js';
 
 const tasks = {writer:"Narrative Writer",embedding:"Embedding",reranker:"Reranker",
   relations:"Scene 关系",dreams:"梦境",narrative_scout:"叙事卷找材料",persona:"心绪/防撤退",
@@ -370,7 +370,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       <label className="settings-toggle"><span><strong>本次准备时复用兼容的旧向量</strong>
         <small>仅同一上游的同一模型（例如只换 Serein 内的别名）、向量设置与维度一致时可复用。上游若原地更换了模型版本，复用可能影响召回准确率；不同模型会重新生成。</small></span>
         <input type="checkbox" role="switch" disabled={busy||!config.assignments.embedding} checked={reuseExistingVectors} onChange={event=>setReuseExistingVectors(event.target.checked)} /></label>
-      <div className="settings-actions"><button disabled={busy || !config.assignments.embedding || (config.index_status && config.index_status.status !== "ready")} type="button" onClick={prepare}>建立 / 补齐检索索引</button>
+      <div className="settings-actions"><button disabled={busy || !config.assignments.embedding || !canPrepareIndex(config.index_status)} type="button" onClick={prepare}>建立 / 补齐检索索引</button>
         <button type="button" disabled={busy} onClick={async()=>{try{await refreshIndexStatus();}catch(error){setStatus(error.message);}}}>刷新索引状态</button>
         {(config.index_status?.status === 'paused' || config.index_status?.status === 'running') && <button type="button" disabled={busy} onClick={recoverIndex}>修正后恢复索引</button>}
       </div>

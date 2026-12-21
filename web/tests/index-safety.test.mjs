@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {indexSafetySummary,resumeIndex,readIndexStatus} from '../src/memoryPreparation.js';
+import {canPrepareIndex,indexSafetySummary,resumeIndex,readIndexStatus} from '../src/memoryPreparation.js';
 import {Readable} from 'node:stream';
 import config from '../vite.config.mjs';
 
@@ -16,6 +16,16 @@ test('index feedback distinguishes a missing selection from an upstream denial',
   const paused = {status:'paused',attempts:1};
   assert.match(indexSafetySummary({...paused,reason:'embedding_not_selected'}), /未发送 Embedding 请求/);
   assert.match(indexSafetySummary({...paused,reason:'index_configuration_or_contract_error',provider_http_status:403}), /HTTP 403.*权限/);
+});
+
+test('explicit preparation can retry only its own operation after the provider delay',()=>{
+  const state = {status:'backoff',operation:'serein.configured_models.prepare_selected',retry_at:120};
+  assert.equal(canPrepareIndex(state,119999),false);
+  assert.equal(canPrepareIndex(state,120000),true);
+  assert.equal(canPrepareIndex({...state,operation:'serein.recall.worker.update_pending'},120000),false);
+  assert.equal(canPrepareIndex({...state,status:'paused'},120000),false);
+  assert.equal(canPrepareIndex({...state,retry_at:null},120000),false);
+  assert.match(indexSafetySummary(state),/可重新建立索引/);
 });
 
 test('recovery posts explicit confirmation and observed state token',async()=>{

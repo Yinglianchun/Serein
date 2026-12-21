@@ -83,6 +83,12 @@ export async function prepareMemoryIndex({fetchImpl = fetch, loadSettings, reuse
   }
 }
 
+export function canPrepareIndex(state, now = Date.now()) {
+  if (!state || state.status === 'ready') return true;
+  return state.status === 'backoff' && state.operation === 'serein.configured_models.prepare_selected'
+    && Number.isFinite(state.retry_at) && state.retry_at * 1000 <= now;
+}
+
 export function indexSafetySummary(state = {}) {
   const reasons = {
     embedding_not_selected: '本次未发送 Embedding 请求。请在“设置 → 配置”选择并保存 Embedding 模型，然后恢复索引并重新建立。',
@@ -96,7 +102,7 @@ export function indexSafetySummary(state = {}) {
     attempt_limit: '已达到尝试上限。',
   };
   if (!state.status || state.status === 'ready') return '后台索引可用。';
-  const status = {paused:'已暂停', backoff:'等待退避', running:'处理中'}[state.status] || '状态待确认';
+  const status = {paused:'已暂停', backoff:canPrepareIndex(state) ? '可重新建立索引' : '等待重试', running:'处理中'}[state.status] || '状态待确认';
   let reason = reasons[state.reason] || '';
   if (['transient_provider_error', 'index_configuration_or_contract_error'].includes(state.reason) && Number.isInteger(state.provider_http_status)) {
     const code = state.provider_http_status;
