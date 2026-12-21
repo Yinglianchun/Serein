@@ -1,8 +1,11 @@
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Body, Request, HTTPException
+from functools import partial
+import anyio
+from anyio import to_process
 from pydantic import BaseModel, Field
 from typing import Literal
 import json
-from ..imports import stage, list_imports, initialize_imports, release_imported_originals
+from ..imports import stage, list_imports, initialize_imports, release_imported_originals, undo_import
 from ..core.store import Store
 from ..work_tasks import enqueue, read_status, status, pause
 
@@ -22,9 +25,41 @@ def routes(settings,auth):
     def preview(body:Upload):
         return stage(settings.database,body.content,body.filename,body.mode,body.tagging)
 
+    @router.post('/v1/imports/inspect')
+    async def inspect_file(body:Upload,request:Request):
+        # Parsing large single JSON values cannot be interrupted inside json.loads.
+        # A disconnected preview can stop its parser without stopping the API process.
+        result=None
+        async with anyio.create_task_group() as group:
+            async def watch_disconnect():
+                while not await request.is_disconnected():
+                    await anyio.sleep(.2)
+                group.cancel_scope.cancel()
+            group.start_soon(watch_disconnect)
+            try:
+                result=await to_process.run_sync(partial(stage,inspect_only=True),settings.database,
+                    body.content,body.filename,body.mode,body.tagging,cancellable=True)
+            except ValueError as exc:
+                result=exc
+            finally:
+                group.cancel_scope.cancel()
+        if isinstance(result,ValueError):raise result
+        if result is None:raise HTTPException(499,'已取消识别')
+        return result
+
+    @router.post('/v1/imports/{identifier}/undo-preview')
+    def preview_undo(identifier:str):
+        return undo_import(settings.database,identifier)
+
+    @router.post('/v1/imports/{identifier}/undo')
+    def undo(identifier:str,body:dict):
+        if body.get('confirm')!=identifier or not isinstance(body.get('preview'),dict):
+            raise ValueError('请核对这份文件的撤销范围后确认。')
+        return undo_import(settings.database,identifier,expected=body['preview'])
+
     @router.get('/v1/imports')
-    def listing():
-        entries=list_imports(settings.database)
+    def listing(selected:str|None=None):
+        entries=list_imports(settings.database,selected)
         with Store(settings.database,read_only=True) as store:
             boundaries=dict(store.conn.execute("""
                 SELECT upload_id,released FROM pipeline_import_boundaries
@@ -54,9 +89,6 @@ def routes(settings,auth):
     @router.post('/v1/imports/{identifier}/continue')
     def proceed(identifier:str,body:ImportOptions|None=Body(default=None)):
         initialize_imports(settings.database)
-        with Store(settings.database,read_only=True) as store:
-            if not store.conn.execute('SELECT 1 FROM file_imports WHERE id=?',(identifier,)).fetchone():
-                raise ValueError('找不到导入任务')
         return enqueue(settings.database,'import:'+identifier,{'large_batch':body.large_batch if body else False})
 
     @router.post('/v1/imports/{identifier}/pause')

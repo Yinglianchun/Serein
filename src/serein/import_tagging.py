@@ -61,8 +61,18 @@ def tagging_failure(error):
     return '模型请求或输出校验失败'
 
 
+READY_JOBS="""SELECT j.* FROM import_tag_jobs j LEFT JOIN file_imports f ON f.id=j.upload_id
+    WHERE j.status='pending' AND (j.upload_id='' OR (f.tagging=1 AND f.cursor=f.total))"""
+
+
+def ready_job(store,job):
+    return store.conn.execute(READY_JOBS+" AND j.document_id=? AND j.body_hash=? AND j.upload_id=?",
+        (job['document_id'],job['body_hash'],job['upload_id'])).fetchone() is not None
+
+
 async def tag_one(database,job):
     with Store(database,read_only=True) as store:
+        if not ready_job(store,job):return  # Undo may have cancelled a job already selected by the worker.
         doc=store.read(job['document_id'])
         materials,stamp=snapshot(store,doc) if doc else ([], '')
     if doc and doc['metadata'].get('legacy_tagging_pending'):return
@@ -101,6 +111,7 @@ async def tag_one(database,job):
             entities,rejected=validate(output.get('entities'),sent_materials)
             cues=validate_cues(output.get('cues'),blocked_names) if generate_cues else None
             with Store(database) as store,store.transaction(immediate=True):
+                if not ready_job(store,job):return
                 current=store.read(doc['id'])
                 if (not current or current['revision']!=doc['revision'] or current['lifecycle']!='active'
                         or snapshot(store,current)[1]!=stamp):
@@ -120,10 +131,14 @@ async def tag_one(database,job):
         except Exception as exc:
             status='failed'  # A completed or timed-out request may already be billed.
             error=tagging_failure(exc)+'；原文已保留，可重试'
-    with Store(database) as store:
-        store.conn.execute('UPDATE import_tag_jobs SET status=?,attempts=attempts+1,error=? WHERE document_id=? AND body_hash=?',
-            (status,error,job['document_id'],job['body_hash']))
-        if status=='done':
+    with Store(database) as store,store.transaction(immediate=True):
+        current=store.read(job['document_id'])
+        if current and doc and current['metadata'].get('import_owned_revision',0)>doc['revision']:
+            return  # The file was undone and re-imported during this model request.
+        updated=store.conn.execute("""UPDATE import_tag_jobs SET status=?,attempts=attempts+1,error=?
+            WHERE document_id=? AND body_hash=? AND upload_id=? AND status='pending'""",
+            (status,error,job['document_id'],job['body_hash'],job['upload_id'])).rowcount
+        if updated and status=='done':
             store.conn.execute('DELETE FROM tagging_outbox WHERE document_id=?',(job['document_id'],))
 
 
@@ -148,14 +163,16 @@ async def process(database):
                 store.conn.execute('DELETE FROM tagging_outbox WHERE document_id=?',(doc['id'],));continue
             if job and not job['body_hash'].startswith('entities-v1:') and job['body_hash']!=digest(doc['body_md']):
                 store.conn.execute('DELETE FROM tagging_outbox WHERE document_id=?',(doc['id'],));continue  # An edited legacy import retains its original skip contract.
-            store.conn.execute("INSERT INTO import_tag_jobs(document_id,body_hash,upload_id) VALUES (?,?,'') "
+            # An undo between the outbox read and this upsert must not recreate
+            # a cancelled Operit job as a generic, immediately runnable job.
+            store.conn.execute("INSERT INTO import_tag_jobs(document_id,body_hash,upload_id) SELECT ?,?,'' "
+                "WHERE ? OR EXISTS (SELECT 1 FROM import_tag_jobs WHERE document_id=?) "
                 "ON CONFLICT(document_id) DO UPDATE SET body_hash=excluded.body_hash,status='pending',attempts=0,error='' "
                 "WHERE import_tag_jobs.body_hash!=excluded.body_hash OR import_tag_jobs.status='stale' "
-                "OR (import_tag_jobs.status='done' AND ?)",(doc['id'],stamp,missing_cues))
+                "OR (import_tag_jobs.status='done' AND ?)",(doc['id'],stamp,'operit_original' not in meta,doc['id'],missing_cues))
             store.conn.execute('DELETE FROM tagging_outbox WHERE document_id=?',(doc['id'],))
     with Store(database,read_only=True) as store:
-        jobs=[dict(row) for row in store.conn.execute("SELECT j.* FROM import_tag_jobs j LEFT JOIN file_imports f ON f.id=j.upload_id "
-             "WHERE j.status='pending' AND (j.upload_id='' OR f.cursor=COALESCE(json_extract(f.payload_json,'$.total'),json_array_length(f.payload_json,'$.entries'))) ORDER BY j.rowid LIMIT 2")]
+        jobs=[dict(row) for row in store.conn.execute(READY_JOBS+' ORDER BY j.rowid LIMIT 2')]
     await asyncio.gather(*(tag_one(database,job) for job in jobs))
 
 

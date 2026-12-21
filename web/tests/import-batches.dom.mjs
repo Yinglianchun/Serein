@@ -7,7 +7,7 @@ import {build} from 'esbuild';
 import {JSDOM} from 'jsdom';
 
 const dom=new JSDOM('<div id="root"></div>',{url:'http://synthetic.invalid',pretendToBeVisual:true});
-for(const key of ['window','document','navigator','HTMLElement','Event','Node'])
+for(const key of ['window','document','navigator','HTMLElement','Event','Node','File','FileReader'])
   Object.defineProperty(globalThis,key,{value:dom.window[key],configurable:true});
 globalThis.IS_REACT_ACT_ENVIRONMENT=true;
 dom.window.requestAnimationFrame=callback=>setTimeout(callback,0);
@@ -17,18 +17,35 @@ const interval=globalThis.setInterval,clear=globalThis.clearInterval;
 globalThis.setInterval=fn=>{poll=fn;return 1;};globalThis.clearInterval=()=>{};
 const job={id:'synthetic-upload',filename:'Synthetic history.json',format:'messages',sessions:1,total:1000,
   status:'ready',processed:0,inserted:0,duplicate:0,failed:0,errors:[],warnings:[],preview:[],event_boundary_active:true};
-const requests=[],previewRequests=[];
+const requests=[],previewRequests=[],staged=[],undos=[];
+let history=[job],finishInspection,inspectionSignal,rejectUndo=false;
+const scope={id:job.id,filename:job.filename,originals:70,original_ids:Array.from({length:70},(_,i)=>i+1),scene_ids:[],remaining:925,duplicate:2,kept:3,archived_scenes:0};
 globalThis.fetch=async(url,options={})=>{
   let data;
-  if(url==='/__serein/imports'){historyReads++;data={items:[job],tagging:{}};}
-  else if(url==='/__serein/imports/preview'){
+  if(url.split('?')[0]==='/__serein/imports'){
+    const selected=new URL(url,document.baseURI).searchParams.get('selected');
+    historyReads++;data={items:history.filter((item,i)=>i<10||item.id===selected),tagging:{}};
+  }
+  else if(url==='/__serein/imports/inspect'){
     const args=JSON.parse(options.body);previewRequests.push(args);
-    data={...job,id:'synthetic-preview',filename:args.filename,status:'ready',task:null};
+    inspectionSignal=options.signal;
+    if(args.filename==='dropped.txt')await new Promise(resolve=>{finishInspection=resolve;});
+    data={...job,id:'synthetic-preview',filename:args.filename,status:'ready',processed:0,task:null,unstaged:true};
+    if(args.filename===job.filename)data={...job,task:null};
     if(args.filename==='conversation.md')Object.assign(data,{format:'aru',total:2,preview:[{role:'user',text:'第一条'},{role:'assistant',text:'第二条'}]});
   }
-  else if(url.endsWith('/continue')){
+  else if(url.endsWith('/preview')){
+    const args=JSON.parse(options.body);staged.push(args);
+    data={...job,id:'synthetic-preview',filename:args.filename,status:'ready',task:null};history=[data];
+  }else if(url.endsWith('/undo-preview'))data=scope;
+  else if(url.endsWith('/undo')){
+    undos.push(JSON.parse(options.body));
+    if(rejectUndo)return {ok:false,json:async()=>({detail:'这份导入已有变化，请重新查看撤销范围。'})};
+    history=[];data=scope;
+  }else if(url.endsWith('/continue')){
     const args=JSON.parse(options.body);requests.push(args);
-    job.task={status:'queued',arguments:args};data=job.task;
+    const target=history.find(row=>url.endsWith('/'+row.id+'/continue'));
+    target.task={status:'queued',arguments:args};data=target.task;
   }else if(url.endsWith('/pause')){
     job.task.status='paused';data=job.task;
   }else if(url.endsWith('/skip-summary')){
@@ -92,14 +109,13 @@ try{
   assert.equal(document.querySelector('.import-preview').textContent,priorPreview,'Rejected backup preserves the current import');
   for(const filename of ['history.json','history.jsonl','history.md','history.txt']){
     const content='Synthetic conversation '+filename;
-    Object.defineProperty(input,'files',{value:[{name:filename,size:content.length,text:async()=>content}],configurable:true});
+    Object.defineProperty(input,'files',{value:[new File([content],filename)],configurable:true});
     await act(async()=>{input.dispatchEvent(new Event('change',{bubbles:true}));await wait();});
     assert.deepEqual(previewRequests.at(-1),{filename,content,mode:'conversation',tagging:false});
     assert.equal(recovery(),null,'A normal import clears the database-only notice');
   }
   assert.equal(previewRequests.length,4);assert.equal(statusScrolls,2,'Only rejected databases scroll the existing status into view');
-  let resumeRead;
-  const incoming={name:'dropped.txt',size:9,text:()=>new Promise(resolve=>{reads++;resumeRead=resolve;})};
+  const incoming=new File(['synthetic'],'dropped.txt');
   function dropFile(file){
     const event=new Event('drop',{bubbles:true,cancelable:true});
     Object.defineProperty(event,'dataTransfer',{value:{files:[file]}});
@@ -110,19 +126,55 @@ try{
   assert.equal(reads,0);
   await act(async()=>{upload.dispatchEvent(new Event('dragover',{bubbles:true,cancelable:true}));});
   assert(upload.classList.contains('is-dragging'));
-  await act(async()=>{dropFile(incoming);dropFile(incoming);});
-  assert.equal(reads,1);
+  await act(async()=>{dropFile(incoming);dropFile(incoming);await wait();});
+  assert.equal(previewRequests.length,5);
   assert(input.disabled);
   assert(!upload.classList.contains('is-dragging'));
-  await act(async()=>{resumeRead('synthetic');await wait();});
+  await act(async()=>{button('取消识别').click();});
+  assert(inspectionSignal.aborted);
+  await act(async()=>{finishInspection();await wait();});
+  assert.doesNotMatch(document.body.textContent,/dropped\.txt/);
   assert.deepEqual(previewRequests.slice(4),[{filename:'dropped.txt',content:'synthetic',mode:'conversation',tagging:false}]);
   assert(!input.disabled);
   assert.match(document.getElementById('conversation-upload-help').textContent,/Aru.*单个对话.*\.md/);
   const aru='# 测试\n\n> 由 Aru 导出于: 2026-01-01T10:02:00Z\n\n---\n\n## 你 · 2026-01-01T10:00:00Z\n\n第一条\n\n## 助手 · 2026-01-01T10:01:00Z\n\n第二条';
-  await act(async()=>{dropFile({name:'conversation.md',size:aru.length,text:async()=>aru});await wait();});
+  await act(async()=>{dropFile(new File([aru],'conversation.md'));await wait();});
   assert.equal(previewRequests.at(-1).content,aru);
   assert.match(document.querySelector('.import-preview').textContent,/conversation\.md · Aru · 1 个对话 · 2 条.*用户第一条AI第二条/);
   assert.equal(requests.length,1,'Preview must not start another import');
+  const click=async label=>act(async()=>{button(label).click();await wait();});
+  await act(async()=>{await poll();});
+  assert(!button('撤销这次导入'));
+  await click('取消导入');
+  assert.equal(staged.length,0);
+  history=[...Array.from({length:10},(_,i)=>({...job,id:'new-'+i,filename:'new-'+i+'.txt'})),job];
+  await act(async()=>{dropFile(new File(['original'],job.filename));await wait();});
+  job.task.status='running';
+  await act(async()=>{await poll();});
+  assert.equal(document.querySelector('.import-preview strong').textContent,job.filename);
+  assert(button('暂停'),'An old file outside the ten latest entries keeps receiving task updates');
+  job.task.status='paused';history=[job];
+  await act(async()=>{await poll();});
+  await click('撤销这次导入');
+  assert.equal(document.activeElement,button('保留这次导入'));
+  assert.match(document.body.textContent,/将删除 70 条原话.*剩余 925 条.*2 条重复.*3 条已被引用/);
+  assert(button('继续导入').disabled);
+  await click('保留这次导入');
+  assert.equal(undos.length,0);
+  rejectUndo=true;
+  await click('撤销这次导入');await click('确认撤销');
+  assert.match(document.body.textContent,/已有变化/);
+  assert(!button('确认撤销'));
+  rejectUndo=false;
+  await click('撤销这次导入');await click('确认撤销');
+  assert.deepEqual(undos.at(-1),{confirm:job.id,preview:scope});
+  assert(!document.querySelector('.import-preview'));
+  await act(async()=>{dropFile(new File([aru],'conversation.md'));await wait();});
+  await click('开始导入');
+  assert.deepEqual(staged,[{filename:'conversation.md',content:aru,mode:'conversation',tagging:false}]);
+  assert(button('暂停'));
+  assert(!button('撤销这次导入'));
+  history=[job];
   Object.assign(job,{status:'completed',processed:1000,inserted:1000,task:{status:'completed'}});
   await act(async()=>{root.unmount();root=mount();await wait();});
   assert.match(document.querySelector('.import-preview').textContent,/已归档/);

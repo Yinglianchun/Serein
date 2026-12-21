@@ -77,8 +77,15 @@ def _finish_file(store,value,result):
 
 def enqueue(database,key,arguments=None,*,followup_if_running=False):
     with Store(database) as store,store.transaction(immediate=True):
+        if key.startswith('import:') and not store.conn.execute(
+                'SELECT 1 FROM file_imports WHERE id=?',(key.removeprefix('import:'),)).fetchone():
+            raise ValueError('找不到导入任务')
         value=_recover(_get(store,key))
         upload_id=(arguments or {}).get('upload_id') if key=='pipeline' else None
+        if upload_id and not store.conn.execute("""SELECT 1 FROM file_imports f
+                JOIN pipeline_import_boundaries b ON b.upload_id=f.id
+                WHERE f.id=? AND f.cursor=f.total AND b.released=1""",(upload_id,)).fetchone():
+            raise ValueError('这份文件已撤销或尚未放行，请刷新导入记录。')
         if value['status'] in ('queued','running'):
             if upload_id:
                 if value.get('arguments')==arguments:return value

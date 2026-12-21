@@ -2459,6 +2459,11 @@ label:has(input:focus-visible) {
 .import-upload span,.import-help { color: #77837d; font-size: .85rem; line-height: 1.7; }
 .import-upload input { max-width: 100%; }
 .import-preview progress { width: 100%; margin-top: 18px; accent-color: #526d61; }
+.import-preview, .import-undo { overflow-wrap: anywhere; }
+.import-undo { margin-top: 18px; padding: 16px 18px; border-inline-start: 3px solid #966443; background: #faf6f1; }
+.import-undo h5 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
+.import-undo p { font-size: 14px; line-height: 1.75; margin-block: 6px; }
+.import-undo .settings-actions { margin-top: 14px; }
 .import-preview blockquote { border-left: 2px solid #dce4df; padding-left: 16px; margin: 14px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .import-error { color: #985846; }
 .import-refresh { margin-inline-start: 6px; }
