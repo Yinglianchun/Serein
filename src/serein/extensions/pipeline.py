@@ -1809,6 +1809,9 @@ def settle(database,batch,data,routed,plans):
     result['retained_materials']=bool(remaining)
     compacted_input=encode(data if remaining else compact_batch_snapshot(data))
     with Store(database,read_only=True) as store:
+        if remaining:
+            result['settlement']={'writer_stage':pending_materials.writer_stage(store.conn,batch['id']),
+                                  'reasons':pending_materials.settlement_reasons(plans,remaining)}
         compacted_jobs=[] if remaining else [(encode(compact_job_request(row['request_json'])),row['id']) for row in
                         store.conn.execute('SELECT id,request_json FROM pipeline_jobs WHERE batch_id=?',(batch['id'],))]
     result['task_snapshot_compacted']=not bool(remaining)

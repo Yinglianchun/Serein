@@ -120,6 +120,22 @@ test('only complete exchanges can be excluded after a local preview',async()=>{
 test('continuing a pending item sends its id and starts work only after resume',async()=>{
   await render();await click('从失败步骤继续');assert.deepEqual(requests[0].body,{pending_id:17,replan:false});assert(requests.some(r=>r.url.endsWith('/next')));assert.match(document.body.textContent,/event-synthetic/);
 });
+test('settlement explains which originals were held and whether Writer participated',async()=>{
+  await render('completed',[],{...item,settlement:{writer_stage:'not_started',
+    reasons:[{source_ids:[101,102],reason:'目前有 1 轮完整交流，设置要求至少 2 轮。'}]}});
+  assert.match(document.body.textContent,/本批未进入 Writer 写作/);
+  assert.match(document.body.textContent,/#101、#102.*1 轮完整交流/);
+  await render('completed',[],{...item,settlement:{writer_stage:'returned',reasons:[]}});
+  assert.match(document.body.textContent,/本批已收到 Writer 返回/);
+  assert.match(document.body.textContent,/旧记录没有单列/);
+  await render('completed',[],{...item,reason:'本轮尚有 10 条原话未结算；同批已保存 1 条事件',
+    settlement:{writer_stage:'requested',reasons:[{source_ids:Array.from({length:10},(_,i)=>i+1),reason:'待核对'}]}});
+  assert.match(document.body.textContent,/本批已创建 Writer 任务.*同批已保存 1 条事件/);
+  const sources=document.querySelector('.pending-material__reason details');
+  assert.equal(sources.open,false);
+  assert.match(sources.textContent,/10 条原话.*#9、#10/);
+  assert.equal(requests.length,0);
+});
 test('a busy pipeline does not start another task',async()=>{
   await render();busy=true;await click('从失败步骤继续');busy=false;assert(!requests.some(r=>r.url.endsWith('/next')));assert.match(document.body.textContent,/整理正在运行/);
 });

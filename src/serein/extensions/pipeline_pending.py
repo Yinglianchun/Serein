@@ -103,6 +103,65 @@ def source_locator(messages):
                                'chars':len(longest.get('content','')),'preview':longest.get('content','')[:160]}}
 
 
+def writer_stage(conn,batch_id):
+    row=conn.execute("""SELECT output_json IS NOT NULL FROM pipeline_jobs
+        WHERE batch_id=? AND role GLOB 'event_writer:*' ORDER BY 1 DESC LIMIT 1""",(batch_id,)).fetchone()
+    if row is None:return 'not_started'
+    return 'returned' if row[0] else 'requested'
+
+
+def saved_settlement(conn,row,saved):
+    if saved:return json.loads(saved)
+    if row['reason']=='材料暂缓或 Writer 证据不足；保留切分方案等待补写' or row['reason'].startswith('本轮尚有 '):
+        return {'writer_stage':writer_stage(conn,row['batch_id']),'reasons':[]}
+
+
+def settlement_reasons(plans,remaining):
+    """Explain only originals still pending after all Track decisions are combined."""
+    grouped={}
+    def add(ids,reason):
+        affected=remaining.intersection(ids)
+        if affected:
+            grouped.setdefault(reason,set()).update(affected)
+
+    for component,plan,written in plans:
+        units={m['unit_root_message_id']:m.get('source_message_ids',[m['unit_root_message_id']])
+               for m in component.get('memberships',[])}
+        for row in (plan.get('decision_review') or {}).get('dispositions',[]):
+            if row['disposition']=='defer':
+                related='、'.join('#'+str(sid) for sid in row['parked_source_message_ids'])
+                add((sid for root in row['unit_roots'] for sid in units.get(root,[])),
+                    f'切分模型建议结合待整理原话 {related} 再判断。'+row['reason'])
+        for row in plan.get('admission_receipts',[]):
+            if row['disposition']=='defer_shared_bridge':
+                add(row['source_ids'],'这段与另一条暂缓的提案共用原话，等那段可以整理后一起处理。')
+            elif row['disposition']=='defer':
+                reason=('这段里还有一句话在等回复。' if row['waiting_reply'] else
+                        f"目前有 {row['rounds']} 轮完整交流，设置要求至少 {row['minimum']} 轮。")
+                add(row['source_ids'],'已开启普通交流轮次门槛。'+reason)
+        for row in plan['hard_skips']:
+            reason={'no_new_sources':'这些原话已经属于旧 Event，没有新增材料可追加。',
+                    'capacity_boundary_unresolved':'旧 Event 剩余篇幅不足，本次没有确定新 Event 的边界。'}.get(
+                        row.get('reason'),'接续提案涉及受保护的旧 Event，需要核对原话与已有 Event。')
+            if row.get('blocked_by_event_refs'):
+                reason='这段与另一条暂缓的接续提案共用原话，需要一起核对。'
+            add(row['defer_source_message_ids'],reason)
+        for row in plan.get('curator_omission_deferrals',[]):
+            reason=('这组材料与漏项共用原话、旧 Event 或待办，需要一起核对。'
+                    if row.get('reason')=='curator_omission_dependency' else '切分模型遗漏了原话的去向，相关材料留待复核。')
+            add(row['deferred_source_message_ids'],(row.get('pause') or {}).get('reason',reason))
+        if plan.get('host_deferrals'):
+            add(plan['defer_source_message_ids'],'同一 Track 的候选 Event 超出上限，需先整理候选 Event。')
+        for event,output in written:
+            if not output['evidence_sufficient']:
+                reason=('这些原话已经属于旧 Event，没有新增材料可追加。' if output.get('no_new_sources')
+                        else 'Writer 已审阅，认为现有原话不足以支持正文。可核对原话后再补写。')
+                add(event['source_message_ids'],reason)
+    unexplained=remaining.difference(*grouped.values())
+    add(unexplained,'本次保留了原话，阶段记录没有给出更具体的暂缓理由。')
+    return [{'source_ids':sorted(ids),'reason':reason} for reason,ids in grouped.items()]
+
+
 def resume_requires_replan(conn,row,data,ids):
     # A completed cut that parked every original before Writer would be replayed verbatim.
     if row['batch_status']!='done' or row['kind']!='writing' or row['status']!='open':
@@ -114,7 +173,8 @@ def resume_requires_replan(conn,row,data,ids):
 
 
 def entries(conn, *, limit=100):
-    rows=conn.execute('''SELECT pm.*,b.input_json,b.status AS batch_status FROM pipeline_pending_materials pm
+    rows=conn.execute('''SELECT pm.*,b.input_json,b.status AS batch_status,
+        json_extract(b.result_json,'$.settlement') AS settlement FROM pipeline_pending_materials pm
         JOIN pipeline_batches b ON b.id=pm.batch_id ORDER BY CASE WHEN pm.status IN ('open','running') THEN 0 ELSE 1 END,pm.id DESC LIMIT ?''',(limit,)).fetchall()
     result=[]
     for row in rows:
@@ -126,6 +186,7 @@ def entries(conn, *, limit=100):
         result.append({key:row[key] for key in ('id','batch_id','scope','status','kind','reason','updated_at')} |
             {'source_ids':ids,'originals':len(ids),'original_chars':sum(len(m['content']) for m in source),
              'locator':source_locator(source),'batch_status':row['batch_status'],
+             'settlement':saved_settlement(conn,row,row['settlement']),
              'resume_requires_replan':resume_requires_replan(conn,row,data,pending_ids),
              'can_skip':row['batch_status'] in ('pending','paused_failure','retry_wait','routing_only','needs_repair','waiting_materials'),
              'summary':'；'.join(str(c.get('subject',''))+': '+str(c.get('throughline','')) for c in cards)[:240],
@@ -158,7 +219,7 @@ def detail(database,pending_id):
     with Store(database,read_only=True) as store:
         row=store.conn.execute('SELECT * FROM pipeline_pending_materials WHERE id=?',(pending_id,)).fetchone()
         if row is None:raise ValueError('找不到待处理材料')
-        batch=store.conn.execute('SELECT input_json,status FROM pipeline_batches WHERE id=?',(row['batch_id'],)).fetchone()
+        batch=store.conn.execute("SELECT input_json,status,json_extract(result_json,'$.settlement') AS settlement FROM pipeline_batches WHERE id=?",(row['batch_id'],)).fetchone()
         data=json.loads(batch['input_json']);ids=set(json.loads(row['source_ids_json']))
         messages=[m for m in data.get('routing_messages',[]) if m['id'] in ids]
         jobs=[{'role':j['role'],'output':json.loads(j['output_json']) if j['output_json'] else None}
@@ -167,6 +228,7 @@ def detail(database,pending_id):
         error=last_attempt(store.conn,row['batch_id'],data,errors_only=True)
         return {'id':row['id'],'batch_id':row['batch_id'],'status':row['status'],'batch_status':batch['status'],
                 'kind':row['kind'],'reason':row['reason'],'locator':source_locator(messages),
+                'settlement':saved_settlement(store.conn,row,batch['settlement']),
                 'originals':len(messages),'original_chars':sum(len(m['content']) for m in messages),'messages':messages,
                 'jobs':jobs,'last_attempt':dict(attempt) if attempt else None,
                 'last_error':dict(error) if error else None}

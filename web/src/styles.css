@@ -7734,6 +7734,8 @@ label:has(input:focus-visible) {
 .summary-boundary button { justify-self: start; }
 .pending-materials__notice { padding: 14px 16px; border-left: 3px solid #657a72; background: #f0f4f1; font-size: 13px; line-height: 1.8; }
 .pending-material { padding: 22px 0; border-top: 1px solid var(--line); }
+.settings-panel .settings-link.settlement-link { min-height: 44px; }
+.pending-material[data-settlement]:focus-visible { outline: 2px solid #657a72; outline-offset: 4px; }
 .pending-material h4, .pending-material-detail h4 { margin: 0 0 12px; font-size: 16px; font-weight: 500; }
 .pending-material p, .pending-material-detail p { line-height: 1.8; overflow-wrap: anywhere; }
 .pending-material__meta { color: var(--muted); font-size: 12px; }

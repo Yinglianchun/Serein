@@ -137,6 +137,18 @@ test('image history stays collapsed and a paused batch still has its own recover
   assert.doesNotMatch(document.body.textContent,/image_transcriptions/);
   assert.match(button('重试此批次').closest('p').textContent,/本批已暂停.*转录条数/);
 });
+test('a zero-Event result links directly to the retained explanation',async()=>{
+  await render({status:'completed',stage:'current',result:{events:0,batch_id:'held-text',deferred:2},pending_materials:[
+    {id:9,batch_id:'other',status:'open',kind:'writing',originals:2,original_chars:50,
+      settlement:{writer_stage:'not_started',reasons:[]}},
+    {id:7,batch_id:'held-text',status:'open',kind:'writing',originals:2,original_chars:50,
+      settlement:{writer_stage:'returned',reasons:[{source_ids:[1,2],reason:'Writer 认为证据不足。'}]}}]});
+  await click(button('查看暂缓原因和 Writer 进度'));
+  assert.equal(document.activeElement.getAttribute('aria-label'),'待办 7');
+  assert.match(document.activeElement.textContent,/本批已收到 Writer 返回/);
+  assert.doesNotMatch(document.body.textContent,/0 条事件提案涉及已有内容保护/);
+  assert.equal(requests.filter(item=>item.body).length,0);
+});
 test('each runtime hold is explained when ordinary and runtime repairs coexist',async()=>{
   const value=held();value.blocked_scopes.push({batch_id:'runtime-second',scope:'other',hold_status:'needs_repair',repair_kind:'runtime_contract',reason:'synthetic old version'});
   await render(value);

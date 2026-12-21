@@ -20,6 +20,17 @@ function AttemptSummary({attempt}) {
     {reason||'校验通过'}{(attempt.output_chars>0||!reason)&&` · 输出 ${attempt.output_chars??0} 字符`}</>;
 }
 
+function Settlement({value,reason}) {
+  const stages={not_started:'本批未进入 Writer 写作。',requested:'本批已创建 Writer 任务，尚无写作结果。',returned:'本批已收到 Writer 返回。'};
+  const saved=value.reasons.length>0&&reason?.match(/同批已保存 \d+ 条事件/)?.[0];
+  return <div className="pending-material__reason"><p>{stages[value.writer_stage]}{saved&&saved+'。'}</p>
+    {value.reasons.length?value.reasons.map(row=>{
+      const ids=row.source_ids.map(id=>'#'+id).join('、');
+      return row.source_ids.length<=8?<p key={row.reason}>原话 {ids} · {row.reason}</p>
+        :<details key={row.reason}><summary>{row.source_ids.length} 条原话 · {row.reason}</summary><p>{ids}</p></details>;
+    }):<p>{reason?.startsWith('本轮尚有 ')?reason:'旧记录没有单列每条原话的暂缓原因，可展开阶段结果核对。'}</p>}</div>;
+}
+
 export function PendingMaterials({work,onChange,onStatus,id}) {
   const [items,setItems]=useState([]),[error,setError]=useState(''),[busy,setBusy]=useState(false),[detail,setDetail]=useState(null);
   const [preview,setPreview]=useState(null),[limit,setLimit]=useState(5000),[notice,setNotice]=useState('');
@@ -154,7 +165,8 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
       if(busy)waitMessage='正在处理刚才的操作，请稍候…';
       if(!waitMessage&&ignored.size>0&&detail.id===item.id)waitMessage='请在下方核对要忽略的问答，或清空选择。';
       const recoveryDisabled=Boolean(waitMessage);
-      return <article key={item.id} className="pending-material" aria-label={`待办 ${item.id}`}><h4>待办 {item.id} · {item.resume_requires_replan?'已切分，等待后续材料':item.kind==='writing'?'已切分待补写':'待归线／切分修复'}</h4>
+      return <article key={item.id} className="pending-material" aria-label={`待办 ${item.id}`}
+        data-settlement={item.status==='open'&&item.settlement?item.id:undefined} tabIndex={-1}><h4>待办 {item.id} · {item.resume_requires_replan?'已切分，等待后续材料':item.kind==='writing'?'已切分待补写':'待归线／切分修复'}</h4>
       <p>{item.summary||'归线尚未完成'} · {item.originals} 条原话 · {item.original_chars.toLocaleString()} 字符</p>
       {item.locator?.first_raw_id!==undefined&&<>
         <p className="pending-material__meta">{item.locator.timestamp_source==='import_time'?'导入记录时间：':''}{dateLabel(item.locator.first_at)} 至 {dateLabel(item.locator.last_at)}（北京时间）<br/>
@@ -164,7 +176,7 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
         {item.locator.longest_message&&<p className="pending-material__meta">最长原话：{roleNames[item.locator.longest_message.role]||item.locator.longest_message.role} · raw:{item.locator.longest_message.id} · {item.locator.longest_message.chars.toLocaleString()} 字符{' '}
           <button type="button" className="settings-link" disabled={loadingId===item.id} onClick={()=>read(item.id,item.locator.longest_message.id)} aria-label="定位这条原话" title="定位这条原话">定位</button></p>}
       </>}
-      {item.reason!==item.last_attempt?.error&&<p className="pending-material__reason">{displayPipelineReason(item.reason)}</p>}
+      {item.settlement?<Settlement value={item.settlement} reason={item.reason}/>:item.reason!==item.last_attempt?.error&&<p className="pending-material__reason">{displayPipelineReason(item.reason)}</p>}
       {item.last_attempt&&<p>最后步骤：<AttemptSummary attempt={item.last_attempt}/></p>}
       <p className="pending-material__reason" role="status">{waitMessage||(item.resume_requires_replan?'本批原话全部暂缓。可以等待后续材料，也可以重新切分。':'可以继续整理这批材料。')}</p>
       <div className="settings-actions"><button type="button" disabled={loadingId===item.id} onClick={()=>read(item.id)} aria-label={loadingId===item.id?'正在读取原话…':'查看原话与最后输出'}>{loadingId===item.id?'读取中':'查看'}</button>
@@ -187,7 +199,7 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
     {finished.length>0&&<details><summary>已处理记录（{finished.length}）</summary>{finished.map(item=><p key={item.id}>待办 {item.id} · {item.status==='resolved_routing'?'已恢复归线':item.status==='resolved_skipped'?'已手动跳过，原话保留':item.resolved_event_ids.length?'已保存／承接为 '+item.resolved_event_ids.join('、'):'已处理'} <button type="button" onClick={()=>read(item.id)} aria-label="查看记录" title="查看记录">查看</button></p>)}</details>}
     {detail&&<section className="pending-material-detail" ref={material} tabIndex={-1} aria-label={`待办 ${detail.id} 的原话与最后输出`}>
       <header><h4>待办 {detail.id} 的原话与最后输出</h4><button type="button" onClick={()=>{readSequence.current++;setDetail(null);}} aria-label="收起材料" title="收起材料">收起</button></header>
-      <p>{displayPipelineReason(detail.reason)}</p>
+      {detail.settlement&&!detail.resolution?<Settlement value={detail.settlement} reason={detail.reason}/>:<p>{displayPipelineReason(detail.reason)}</p>}
       {detail.resolution&&open.some(item=>item.id===detail.id&&item.batch_id===detail.batch_id&&item.status==='open')&&
         <div className="pending-recovery">
           <p>本批原话均已处理。已关联 Event {detail.resolution.settled} 条，自动跳过 {detail.resolution.skipped} 条，手动跳过 {detail.resolution.manual_skip} 条。</p>

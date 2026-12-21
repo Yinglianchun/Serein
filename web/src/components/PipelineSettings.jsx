@@ -28,6 +28,8 @@ export function PipelineSettings({onOpenSummary,active=true}) {
   const [recovery,setRecovery]=useState(null),[recoveryLimit,setRecoveryLimit]=useState('');
   const running=['queued','running'].includes(work?.status);
   const holds=work?.blocked_scopes||[];
+  const explanations=work?.pending_materials?.filter(item=>item.status==='open'&&item.settlement)||[];
+  const explanation=explanations.find(item=>item.batch_id===work?.result?.batch_id)||explanations[0];
   const repairHold=holds.find(item=>item.hold_status==='needs_repair');
   const needsRepair=work?.status==='needs_repair'||work?.result?.status==='needs_repair'||Boolean(repairHold);
   const repairInfo=repairHold||(work?.result?.status==='needs_repair'?work.result:work);
@@ -206,9 +208,15 @@ export function PipelineSettings({onOpenSummary,active=true}) {
       {work.prompt_chars>0&&<p>本次提示词 {work.prompt_chars} 字符 · 超时 {work.timeout_seconds} 秒 · 第 {work.attempt||1} 次尝试</p>}
       {work.status==='interrupted'&&<p>任务已中断，可以继续。</p>}
       {work.status==='awaiting_agent'&&<p>任务已准备好，正在等 Agent 返回结果。点“继续”不会启动执行器。没有接入执行器时，可下载任务，交给 Agent 处理后在下方提交 JSON。想让 Serein 自动调用模型，请到“摘要页”选择 API，配置归线、切分和 Event 写作模型并保存。</p>}
-      {work.result?.note&&<p>{work.result.note}</p>}
+      {work.result?.note&&<p>{work.result.note==='本批需要后续上下文，原话仍待整理；不会反复请求同一批。'?'本批没有新结算的原话，本轮整理已结束。':work.result.note}</p>}
       {work.result?.pending>0&&<p>本批仍有 {work.result.pending} 条原话等待后续处理。</p>}
-      {work.result?.deferred>0&&<p>暂缓 {work.result.deferred} 条原话；其中 {work.result.protected_deferrals?.length||0} 条事件提案涉及已有内容保护。可对照原话与已有事件人工处理。</p>}
+      {work.result?.deferred>0&&<p>本轮暂缓 {work.result.deferred} 条原话。{work.result.protected_deferrals?.length>0&&<>其中 {work.result.protected_deferrals.length} 条事件提案涉及已有内容保护，可对照原话与已有事件核对。</>}</p>}
+      {explanation&&<button type="button" className="settings-link settlement-link" onClick={()=>{
+        const card=document.querySelector(`#imports-pending-materials [data-settlement="${explanation.id}"]`);
+        const panel=card?.closest('[role="tabpanel"]');
+        if(panel)panel.scrollTop+=card.getBoundingClientRect().top-panel.getBoundingClientRect().top-12;
+        card?.focus({preventScroll:true});
+      }}>查看暂缓原因和 Writer 进度</button>}
       {curatorOmissions.map((item,index)=>{
         const shared=item.reason==='curator_omission_dependency';
         const ids=item.missing_source_message_ids||[];
@@ -280,6 +288,6 @@ export function PipelineSettings({onOpenSummary,active=true}) {
       {restoreError&&<p role="alert" className="import-error">{restoreError}</p>}
       <div className="settings-actions"><button type="button" onClick={()=>restoreDialog.current.close()}>取消</button><button type="button" disabled={busy||running} onClick={restoreBoundary} aria-label="确认恢复并整理" title="确认恢复并整理">恢复</button></div>
     </dialog>
-    <PendingMaterials work={work} onChange={accept}/>
+    <PendingMaterials id="imports-pending-materials" work={work} onChange={accept}/>
     </section>;
 }

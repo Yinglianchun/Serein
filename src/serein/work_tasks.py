@@ -323,7 +323,7 @@ async def work(settings,key,arguments):
             if not result.get('processed_originals',0):
                 if batch_curator_omissions or result.get('retained_materials'):
                     continue  # Host-retained scope is excluded today; process other ready scopes.
-                return {**result,'status':'current','events':events,'note':'本批需要后续上下文，原话仍待整理；不会反复请求同一批。'}
+                return {**result,'status':'current','events':events,'note':'本批没有新结算的原话，本轮整理已结束。'}
     from .imports import advance_import, DEFAULT_BATCH_SIZE, LARGE_BATCH_SIZE
     identifier=key.removeprefix('import:')
     batch_size=LARGE_BATCH_SIZE if arguments.get('large_batch') is True else DEFAULT_BATCH_SIZE
