@@ -329,6 +329,15 @@ test('per-model effort conversion saves through the model form and retains the r
     await app.act(async()=>{app.setPage('summary');});
     await app.act(async()=>{app.setPage('models');});
     assert.equal(field(label).value,'manual');
+    for (const [mode,hint] of [['proportional','6553'],['adaptive','output_config.effort']]) {
+      await change(mode);
+      assert.ok(field(label).closest('details').textContent.includes(hint));
+      await click('保存上游与模型');
+      const [first,second]=saves.at(-1).upstreams[0].models;
+      assert.equal(first.reasoning_effort_conversion,mode);
+      assert.equal(second.reasoning_effort_conversion,undefined);
+      assert.equal(field(label).value,mode);
+    }
     await change('off');
     await click('保存上游与模型');
     assert.equal(saves.at(-1).upstreams[0].models[0].reasoning_effort_conversion,'off');

@@ -366,28 +366,45 @@ def test_opencode_go_session_is_optional_and_scoped_to_stable_chat_windows(deplo
 
 
 @pytest.mark.parametrize('legacy', [False, True])
-def test_reasoning_effort_mode_roundtrips_per_model(deployment, legacy):
+@pytest.mark.parametrize('mode', ['manual','proportional','adaptive'])
+def test_reasoning_effort_mode_roundtrips_per_model(deployment, legacy, mode):
     settings, client = deployment
-    routes = [{'id': 'manual', 'upstream_model': 'opaque-manual', 'reasoning_effort_conversion': 'manual'},
+    routes = [{'id': 'manual', 'upstream_model': 'opaque-manual', 'reasoning_effort_conversion': mode},
               {'id': 'default', 'upstream_model': 'opaque-default'}]
     connection = {'base_url': 'https://synthetic.invalid/v1', 'protocol': 'anthropic'}
     patch = {'models': [{**connection, **{k:v for k,v in row.items() if k != 'upstream_model'},
                          'model': row['upstream_model'], 'label': row['id']} for row in routes]} if legacy else {
         'upstreams': [{**connection, 'id': 'u', 'name': 'Synthetic', 'models': routes}]}
     client.patch('/v1/settings', json=patch).raise_for_status()
-    assert task_model(settings.database, 'chat', requested='manual')['reasoning_effort_conversion'] == 'manual'
+    assert task_model(settings.database, 'chat', requested='manual')['reasoning_effort_conversion'] == mode
     # Use the public grouped editor receipt, then read through a fresh app to check canonical persistence.
     receipt = client.get('/v1/settings').json()
-    assert [m['reasoning_effort_conversion'] for m in receipt['upstreams'][0]['models']] == ['manual', 'off']
+    assert [m['reasoning_effort_conversion'] for m in receipt['upstreams'][0]['models']] == [mode, 'off']
     for upstream in receipt['upstreams']:
         upstream.pop('api_key_configured', None)
     client.patch('/v1/settings', json={'models': [], 'upstreams': receipt['upstreams']}).raise_for_status()
     fresh = TestClient(create_app(settings, token='synthetic', live=True), headers={'Authorization':'Bearer synthetic'})
-    assert [m['reasoning_effort_conversion'] for m in fresh.get('/v1/settings').json()['upstreams'][0]['models']] == ['manual', 'off']
+    assert [m['reasoning_effort_conversion'] for m in fresh.get('/v1/settings').json()['upstreams'][0]['models']] == [mode, 'off']
 
 
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('mode,options,expected', [
+    ('proportional', {'reasoning_effort':'low'}, {'type':'enabled','budget_tokens':6553}),
+    ('proportional', {'reasoning_effort':'medium'}, {'type':'enabled','budget_tokens':16384}),
+    ('proportional', {'reasoning_effort':'high'}, {'type':'enabled','budget_tokens':26214}),
+    ('proportional', {'reasoning_effort':'low','max_tokens':32000}, {'type':'enabled','budget_tokens':6400}),
+    ('proportional', {'reasoning_effort':'low','max_tokens':None,'max_completion_tokens':2048}, {'type':'enabled','budget_tokens':1024}),
+    ('proportional', {'reasoning_effort':'low','max_tokens':1024}, None),
+    ('proportional', {'reasoning_effort':'high','thinking':{'type':'disabled'}}, {'type':'disabled'}),
+    ('adaptive', {'reasoning_effort':'low','max_tokens':1024}, {'type':'adaptive'}),
+    ('adaptive', {'reasoning_effort':'medium'}, {'type':'adaptive'}),
+    ('adaptive', {'reasoning_effort':'high'}, {'type':'adaptive'}),
+    ('adaptive', {'reasoning_effort':'low','output_config':{'effort':'high','format':{'type':'json_schema'}}}, {'type':'adaptive'}),
+    ('adaptive', {'reasoning_effort':'low','thinking':{'type':'disabled'}}, {'type':'disabled'}),
+    ('adaptive', {'reasoning_effort':'low','thinking':{'type':'enabled','budget_tokens':6553}}, {'type':'enabled','budget_tokens':6553}),
+    ('adaptive', {'reasoning_effort':'low','tool_choice':'required'}, None),
+    ('adaptive', {'reasoning_effort':'low','temperature':0.5}, None),
+    ('adaptive', {'reasoning_effort':'unknown'}, None),
     (None, {'reasoning_effort':'low'}, None),
     ('off', {'reasoning_effort':'low'}, None),
     ('manual', {'reasoning_effort':'low'}, {'type':'enabled', 'budget_tokens':1024}),
@@ -429,6 +446,10 @@ def test_chat_effort_conversion_reaches_anthropic_http(deployment, monkeypatch, 
         seen.append(body)
         assert body['model'] == 'opaque-haiku-alias'
         assert body.get('thinking') == expected
+        if expected == {'type':'adaptive'}:
+            assert body['output_config'] == {'effort':options['reasoning_effort'], **options.get('output_config',{})}
+        else:
+            assert 'output_config' not in body
         assert body['max_tokens'] == (options.get('max_tokens') or options.get('max_completion_tokens') or
                                       (1024 if 'max_tokens' in options else 32768))
         for field in ('temperature', 'top_p'):

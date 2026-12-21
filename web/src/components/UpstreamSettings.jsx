@@ -70,9 +70,17 @@ export function UpstreamSettings({upstreams,settingsVersion,modelIds=[],assignme
         </details>
         {upstream.protocol === "anthropic" && <details><summary>推理强度转换</summary>
           <label className="settings-field"><span>reasoning_effort 转换</span><select value={model.reasoning_effort_conversion || "off"} onChange={event=>editModel(upstream,index,{reasoning_effort_conversion:event.target.value})}>
-            <option value="off">不转换（默认）</option><option value="manual">Manual thinking（固定预算）</option></select></label>
-          <p className="model-connection-help">仅用于 OpenAI Chat Completions 接入。确认该模型支持手动 thinking 后启用；不会根据模型别名判断能力。low / medium / high 分别使用 1024 / 4096 / 8192 token 预算，客户端的 max_tokens 必须大于对应预算；不增加输出上限。</p>
-          <p className="model-connection-help">显式 thinking 优先。未知档位、预算不足、强制工具、采样冲突或 assistant 预填充时跳过转换，并记录原因；不调整其余参数。原生 Anthropic 入口与后台写作不受此设置影响。</p>
+            <option value="off">不转换（默认）</option>
+            <option value="manual">固定预算（Manual）</option>
+            <option value="proportional">比例预算（Manual）</option>
+            <option value="adaptive">自适应（Adaptive）</option>
+          </select></label>
+          <p className="model-connection-help" aria-live="polite">{({
+            manual:"low / medium / high 分别分配 1024 / 4096 / 8192 个思考 token。输出上限需大于所选预算。",
+            proportional:"按输出上限的 20% / 50% / 80% 分配，最低 1024。上限为 32768 时，low 分配 6553。上限不超过 1024 时跳过。",
+            adaptive:"将 low / medium / high 传给 output_config.effort，由模型决定思考用量。请确认上游支持 adaptive thinking 和 effort。"
+          })[model.reasoning_effort_conversion] || "仅对这个模型生效。支持手动思考的模型可选固定或比例预算，支持自适应思考的模型可选 Adaptive。"}</p>
+          <p className="model-connection-help">仅转换来自 OpenAI Chat Completions 的 low / medium / high。客户端明确设置的 thinking 优先。强制调用工具、采样参数冲突或预填助手回复时跳过转换。</p>
         </details>}
         {[assignments.embedding,assignments.reranker].includes(model.id)&&<p className="model-connection-help">用于{assignments.embedding===model.id?'向量':'重排'}，不出现在聊天模型列表中。</p>}
         <details><summary>向量与重排选项</summary>

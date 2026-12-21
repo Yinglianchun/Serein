@@ -42,15 +42,22 @@
 
 设置的「聊天客户端接入」中可以复制两个 Base URL。OpenAI 兼容客户端用 `https://你的域名/v1`；Anthropic Messages 客户端用 `https://你的域名/anthropic`（完整请求路径 `POST /anthropic/v1/messages`）。两种入口使用同一 Gateway Key；Anthropic 客户端用 `x-api-key` 发送。选择配置为 Anthropic Messages 的上游模型，才能使用新入口；网关保留原生消息块和流式事件。手动请求 `POST /v1/messages` 也可使用。它与 OpenAI 到 Anthropic 的思考参数转换是两回事。
 
-**OpenAI reasoning_effort 到手动 thinking（可选）**
+### OpenAI 推理强度转换
 
-在「模型 → 对应上游模型 → 推理强度转换」中，默认选择「不转换」。仅当确认该上游模型支持 Anthropic manual extended thinking 时，才为该模型选择 Manual thinking。模板或 API 的每模型字段是 `reasoning_effort_conversion: manual`，关闭为字符串 `"off"`（YAML 中须加引号）；旧模型未配置时也保持关闭。不根据模型名或代理别名推断支持能力。
+在「模型 → 对应上游模型 → 推理强度转换」选择模式并保存。只作用于 OpenAI `/v1/chat/completions` 到 Anthropic Messages 的请求。每个模型独立设置，模板和 API 使用字段 `reasoning_effort_conversion`。默认关闭，旧配置保持原样。
 
-此选项仅作用于 `POST /v1/chat/completions` 到 Anthropic 上游的请求。`reasoning_effort` 的 `low`、`medium`、`high` 分别映射到 `thinking: {type: enabled, budget_tokens: 1024/4096/8192}`，这是 Serein 的固定预算策略，不是提供商的换算比例。预算须低于最终请求的 `max_tokens`；不自动增大输出上限，不缩放预算。未提供上限时沿用原有 1024 默认值，因此跳过推断。
+| 模式 | 配置值 | 客户端传入 low / medium / high 时 |
+| --- | --- | --- |
+| 不转换 | `"off"` | 不自动生成 thinking，YAML 中请保留引号 |
+| 固定预算（Manual） | `manual` | 分配 1024 / 4096 / 8192 个思考 token |
+| 比例预算（Manual） | `proportional` | 按最终输出上限的 20% / 50% / 80% 向下取整，最低 1024 |
+| 自适应（Adaptive） | `adaptive` | 发送 `thinking.type=adaptive` 和同档 `output_config.effort`，由模型决定用量 |
 
-显式传入的 `thinking`（包括 disabled）优先并保持原样。未知档位、预算不足、强制工具调用、assistant 预填充以及不兼容的采样参数会跳过推断，服务端日志记录固定原因码，不改动其余参数。手动 thinking 仅兼容 temperature 留空或 1、top_p 留空或 0.95–1，以及未设置 top_k；转换仍沿用已有的参数转发规则。
+例如 Aru 经 Serein 连接支持手动预算的上游，选比例预算，移除客户端的 thinking 覆写，发送 `reasoning_effort=low`。输出上限设为 32768 时，思考预算为 6553。上限换成 32000 时为 6400。两种手动模式都要求预算小于最终 `max_tokens`，不足时跳过转换。程序不会自动增大输出上限。未提供上限时通常为 1024。
 
-原生 `/anthropic/v1/messages`（以及 `/v1/messages`）、Responses、非 Anthropic 上游、Writer 与其他后台任务不使用此映射。此选项不提供 adaptive thinking；需要 adaptive 的客户端应使用原生 Anthropic 入口及其 `output_config.effort`。
+请按上游实际支持的能力选择模式。客户端显式指定的 `thinking`（包括 disabled）优先。自适应模式保留客户端的 `output_config`，已有的 effort 优先。未知档位、强制工具调用、助手预填充、temperature 既非空也非 1、top_p 超出 0.95–1 或指定了 top_k 时跳过自动转换，并记录原因码。
+
+原生 Anthropic 入口、Responses、非 Anthropic 上游和后台任务不使用此映射。参阅 [ZenMux 的推理参数换算](https://zenmux.ai/docs/zh/guide/advanced/reasoning.html)和 [Anthropic 自适应思考](https://platform.claude.com/docs/en/build-with-claude/thinking/adaptive)。
 
 预算与兼容性依据 [Anthropic extended thinking 文档](https://platform.claude.com/docs/en/build-with-claude/extended-thinking) 和 [thinking 限制](https://platform.claude.com/docs/en/build-with-claude/thinking)。不同模型和代理能力由使用者确认；有些新模型只支持 adaptive，不能选择 manual。
 

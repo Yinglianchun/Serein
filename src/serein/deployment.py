@@ -258,7 +258,7 @@ def save_settings(database, changes):
                 reranker_url(item)
         if any(item.get('reasoning_content_compat', 'auto') not in ('auto', 'on', 'off') for item in catalog):
             raise ValueError('Unknown reasoning content compatibility policy')
-        if any(item.get('reasoning_effort_conversion', 'off') not in ('off', 'manual') for item in catalog):
+        if any(item.get('reasoning_effort_conversion', 'off') not in ('off', 'manual', 'proportional', 'adaptive') for item in catalog):
             raise ValueError('Unknown reasoning effort conversion mode')
         known = {item['id'] for item in catalog}
         if len(known) != len(catalog):
