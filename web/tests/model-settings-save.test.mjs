@@ -33,6 +33,13 @@ async function withModelSettings(run,initial={}) {
   globalThis.fetch=async(url,options={})=>{
     if(url==='/__serein/pipeline/status')return {ok:true,json:async()=>({pending_materials:[]})};
     if(url==='/__serein/settings/index-status')return {ok:true,json:async()=>structuredClone(state.index_status)};
+    if(url==='/__serein/settings/upstreams-template'){
+      const body=JSON.parse(options.body);
+      assert.equal(body.expected_version,state.settings_version);
+      state.upstreams=JSON.parse(body.template).upstreams;
+      state.models=[];state.settings_version++;
+      return {ok:true,json:async()=>structuredClone(state)};
+    }
     if (url.startsWith('/__serein/gateway-key/')) {
       assert.equal(options.method,'POST');
       keyActions.push(url.split('/').at(-1));
@@ -188,6 +195,56 @@ function replacementState() {
     assignments:Object.fromEntries([...eventTasks,'writer','persona','dreams','narrative_scout','relations','operit_tagging','arc_linker'].map(role=>[role,'old-model']).concat([['embedding','embedding'],['reranker','reranker']])),
     pipeline:{auto_enabled:true,execution_mode:'api',max_prompt_chars:200000,timeout_seconds:600}};
 }
+
+test('template import keeps valid draft bindings and pending summary edits without restoring removed models',async()=>{
+  const initial=replacementState();
+  initial.upstreams[0].models.push({id:'keep',upstream_model:'keep'},{id:'remove',upstream_model:'remove'});
+  await withModelSettings(async({app,state,saves,field,type,click})=>{
+    await app.act(async()=>{app.setPage('summary');});
+    await type('模型读取超时（秒）','900');
+    const select=role=>document.querySelector('#settings-content-summary #task-model-'+role);
+    await app.act(async()=>{
+      for(const [role,id] of [['track_router','keep'],['event_writer','remove']]){
+        select(role).value=id;select(role).dispatchEvent(new Event('change',{bubbles:true}));
+      }
+      app.setPage('models');
+    });
+    const incoming=structuredClone(state.upstreams);
+    incoming[0].models.pop();
+    await app.act(async()=>{
+      const area=document.querySelector('.upstream-template textarea');
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype,'value').set.call(area,JSON.stringify({upstreams:incoming}));
+      area.dispatchEvent(new Event('input',{bubbles:true}));
+    });
+    await click('导入并保存上游');
+    assert.match(document.body.textContent,/上游模板已保存/);
+    await app.act(async()=>{app.setPage('summary');});
+    assert.equal(field('模型读取超时（秒）').value,'900');
+    assert.equal(select('track_router').value,'keep');
+    assert.equal(select('event_writer').value,'old-model');
+    await click('保存自动摘要设置');
+    assert.equal(saves.at(-1).expected_version,5);
+    assert.deepEqual(saves.at(-1).pipeline,{timeout_seconds:900});
+    assert.equal(state.assignments.track_router,'keep');
+    assert.equal(state.assignments.event_writer,'old-model');
+  },initial);
+});
+
+test('index preparation becomes available after the manual backoff expires',async()=>{
+  const initial=replacementState();
+  initial.index_status={status:'backoff',operation:'serein.configured_models.prepare_selected',retry_at:Date.now()/1000+60};
+  await withModelSettings(async({app,state,click})=>{
+    await app.act(async()=>{app.setPage('configuration');});
+    const button=()=>[...document.querySelectorAll('button')].find(el=>el.textContent==='建立 / 补齐检索索引');
+    assert.equal(button().disabled,true);
+    state.index_status.retry_at=Date.now()/1000-1;
+    await click('刷新索引状态');
+    assert.equal(button().disabled,false);
+    state.index_status.operation='serein.recall.worker.update_pending';
+    await click('刷新索引状态');
+    assert.equal(button().disabled,true);
+  },initial);
+});
 
 test('changing a saved embedding only patches its assignment and respects the returned index state',async()=>{
   const initial=replacementState();

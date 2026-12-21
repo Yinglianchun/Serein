@@ -5,14 +5,14 @@ import {createUuid} from "../utils/createUuid.js";
 
 const goBaseUrl = "https://opencode.ai/inference/go/openai/v1";
 
-export function UpstreamSettings({upstreams,modelIds=[],assignments={},onChange,onImported,busy,setBusy,setStatus}) {
+export function UpstreamSettings({upstreams,settingsVersion,modelIds=[],assignments={},onChange,onImported,busy,setBusy,setStatus}) {
   const [template,setTemplate]=useState("");
   const edit=(id,patch)=>onChange(upstreams.map(item=>item.id===id?{...item,...patch}:item));
   const editModel=(upstream,index,patch)=>edit(upstream.id,{models:upstream.models.map((model,i)=>i===index?{...model,...patch}:model)});
   async function importTemplate() {
     setBusy(true);setStatus("");
     try {
-      const response=await fetch("/__serein/settings/upstreams-template",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({template})});
+      const response=await fetch("/__serein/settings/upstreams-template",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({template,expected_version:settingsVersion})});
       if (!response.ok) {
         const result = await response.json().catch(() => ({}));
         const reason = typeof result?.detail === "string" ? result.detail : `请求失败（HTTP ${response.status}）。`;
@@ -31,9 +31,9 @@ export function UpstreamSettings({upstreams,modelIds=[],assignments={},onChange,
       <label className="settings-field"><span>API Base URL</span><input required type="url" placeholder="https://api.example.com/v1" value={upstream.base_url} onChange={event=>edit(upstream.id,{base_url:event.target.value, ...(event.target.value.trim().replace(/\/$/, '') === goBaseUrl ? {} : {opencode_go_session:false})})} /></label>
       <label className="settings-field"><span>API Key</span><input type="password" autoComplete="new-password" value={upstream.api_key || ""}
         data-upstream-api-key data-upstream-id={upstream.id}
-        placeholder={upstream.api_key_configured?"已配置；留空保留":"本地无认证上游可留空"}
+        placeholder={upstream.api_key_configured?"地址不变时留空保留":"本地无认证上游可留空"}
         onChange={event=>edit(upstream.id,{api_key:event.target.value,...(event.target.value?{clear_key:false}:{})})} /></label>
-      {upstream.api_key_configured && <label className="settings-toggle"><span>删除已保存的密钥</span><input type="checkbox" role="switch" checked={upstream.clear_key || false} onChange={event=>edit(upstream.id,{clear_key:event.target.checked})} /></label>}
+      {(upstream.api_key_configured || upstream.api_key_env) && <label className="settings-toggle"><span>删除已保存的密钥</span><input type="checkbox" role="switch" checked={upstream.clear_key || false} onChange={event=>edit(upstream.id,{clear_key:event.target.checked})} /></label>}
       <label className="settings-field"><span>接口格式</span><select value={upstream.protocol} onChange={event=>edit(upstream.id,{protocol:event.target.value,opencode_go_session:false,prompt_cache:"",prompt_cache_retention:""})}>
         <option value="openai">OpenAI 兼容（Chat Completions / Responses / Embeddings / Rerank）</option><option value="anthropic">Anthropic Messages</option></select></label>
       {upstream.protocol === "openai" && upstream.base_url?.trim().replace(/\/$/, '') === goBaseUrl &&

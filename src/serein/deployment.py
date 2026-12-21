@@ -160,6 +160,21 @@ def read_settings(database, *, public=False):
     return result
 
 
+def _merge_connection(previous, patch):
+    merged = {**previous, **patch}
+    if 'base_url' not in patch or patch['base_url'].rstrip('/') == previous.get('base_url', '').rstrip('/'):
+        return merged
+    # The editor sends the displayed environment variable back even when only the URL changed.
+    old_env = previous.get('api_key_env')
+    if old_env and merged.get('api_key_env') == old_env:
+        merged.pop('api_key_env')
+    if 'api_key' not in patch and (previous.get('api_key') or old_env):
+        if not merged.get('api_key_env'):
+            raise ValueError('上游地址已改变，请填写新地址的密钥、指定新的密钥环境变量或明确清除旧密钥后保存。')
+        merged.pop('api_key', None)
+    return merged
+
+
 def save_settings(database, changes):
     changes=deepcopy(changes)
     resume_changes=changes.get('resume') or {}
@@ -207,12 +222,18 @@ def save_settings(database, changes):
                 current['tagging'] = tagging
             elif section == 'models':
                 previous = {item['id']: item for item in current['models']}
-                current['models'] = [{**previous.get(item['id'], {}), **item} for item in values]
+                current['models'] = [_merge_connection(previous.get(item['id'], {}), item) for item in values]
             elif section == 'upstreams':
-                previous = {key: item for item in grouped_upstreams(read_from_store(store)) for key in (item.get('id'), item['name']) if key}
-                current['upstreams'] = [{**previous.get(item.get('id',item['name']), {}), **item} for item in values]
+                groups = grouped_upstreams(read_from_store(store))
+                by_id = {item['id']:item for item in groups if item.get('id')}
+                claimed = {item['id'] for item in values if item.get('id')}
+                by_name = {item['name']:item for item in groups if item.get('id') not in claimed}
+                current['upstreams'] = [_merge_connection(by_id.get(item['id'], {}) if item.get('id')
+                                                         else by_name.get(item['name'], {}), item) for item in values]
                 for item in current['upstreams']:
                     item.setdefault('id', uuid4().hex)
+            elif section == 'upstream':
+                current['upstream'] = _merge_connection(current['upstream'], values)
             else:
                 current[section].update(values)
         if current['features']['narrative_tools']:

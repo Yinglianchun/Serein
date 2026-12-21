@@ -545,6 +545,7 @@ def routes(settings, auth):
             return read_domains()
 
     class TemplateInput(BaseModel):
+        expected_version: int | None = Field(default=None, ge=0)
         template: str = Field(min_length=1, max_length=256000)
 
     @router.post('/v1/settings/upstreams-template')
@@ -558,7 +559,7 @@ def routes(settings, auth):
                 raise HTTPException(400, '请提供包含 gateway.upstreams 列表的 YAML 或 JSON 模板。')
             if not isinstance(gateway['upstreams'], list):
                 raise HTTPException(400, 'gateway.upstreams 需要填写上游列表。')
-            patch = SettingsPatch(upstreams=gateway['upstreams'])
+            patch = SettingsPatch(models=[], upstreams=gateway['upstreams'], expected_version=body.expected_version)
         except yaml.YAMLError as error:
             mark = getattr(error, 'problem_mark', None)
             where = f'（第 {mark.line + 1} 行附近）' if mark else ''

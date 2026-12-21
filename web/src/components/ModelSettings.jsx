@@ -276,6 +276,14 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
     } catch(error){setTrimStatus(error.message);}
     finally{setBusy(false);}
   }
+  function importedCatalog(result) {
+    rememberCatalog(result);
+    const ids=savedModelIds.current;
+    setConfig(current=>({...current,settings_version:result.settings_version,models:result.models,upstreams:result.upstreams,
+      assignments:{...result.assignments,...Object.fromEntries(Object.entries(current.assignments).filter(([,id])=>ids.has(id)))},
+      memory_ready:result.memory_ready,index_status:result.index_status,
+      upstream:{...current.upstream,memory_enabled:result.upstream.memory_enabled}}));
+  }
   async function saveCatalog(event) {
     event.preventDefault();
     if(busy)return;
@@ -334,7 +342,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
         {config&&<form ref={upstreamForm} onSubmit={saveCatalog}>
       <div className="settings-group__heading"><h3>上游与模型</h3></div>
       <p className="model-connection-help">按上游管理模型，密钥只保存在服务端。模型列表与各功能的模型选择会一起保存，自动摘要的其他设置单独保存。</p>
-      <UpstreamSettings modelIds={availableModels.map(m=>m.id)} assignments={config.assignments} upstreams={config.upstreams || []} onChange={changeUpstreams} onImported={value=>{rememberCatalog(value);setConfig(value);setPipelineDraft({});}} busy={busy} setBusy={setBusy} setStatus={setStatus} />
+      <UpstreamSettings settingsVersion={config.settings_version} modelIds={availableModels.map(m=>m.id)} assignments={config.assignments} upstreams={config.upstreams || []} onChange={changeUpstreams} onImported={importedCatalog} busy={busy} setBusy={setBusy} setStatus={setStatus} />
           各功能使用的模型 · <button type="button" className="settings-link" aria-label="分配各功能使用的模型" onClick={onOpenAssignments}>分配</button>
           <div className="settings-actions"><button className="upstream-action" disabled={busy} type="submit" aria-label="保存上游与模型">{busy?"保存中":"保存"}</button></div>
         </form>}
