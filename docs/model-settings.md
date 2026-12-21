@@ -56,6 +56,8 @@
 
 OpenCode Go 的 Chat Completions Base URL 为 `https://opencode.ai/inference/go/openai/v1`。可在该上游启用「发送 OpenCode Go 会话标识」，模板字段为 `opencode_go_session: true`。客户端给出稳定窗口标识时，Serein 才会向 Go 发送对应的 `x-opencode-session`。
 Embedding 使用 `/embeddings`，Reranker 默认使用 Base URL + `/rerank`。若提供商使用其他路径（如百炼 OpenAI 兼容的 `/compatible-api/v1/reranks`），在「模型 → 上游与模型 → 对应模型 → 向量与重排选项」填该模型的 **Reranker 完整地址**（配置字段 `reranker_endpoint`）。地址须与上游 Base URL 使用相同协议、域名和端口，并包含接口路径；不同上游请单独建连接。留空恢复默认，不影响该上游的其他模型、模型发现或 Embedding。
+重排服务即使返回 HTTP 200，响应也须包含合法的结果列表、互不重复且有效的文档编号和 0 到 1 之间的有限分数。格式错误时会报告 `invalid_response`，不会用错误分数排列记忆。
+
 更换 embedding 后，先保存，再点击“建立 / 补齐检索索引”。它会探测维度，生成完整公开路由例句和正文（开启长文分段时还包括 passages）
 向量，同时建立实体与 Arc 范围索引，为新模型创建独立可重建索引。成功后再开启“聊天时自动带入记忆”。
 从旧版少量路由例句升级后，需要重新准备一次；实体与 Arc 不需要另填配置文件。见 [召回说明](recall.md)。

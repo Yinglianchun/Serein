@@ -102,9 +102,29 @@ def test_reranker_failures_cannot_turn_into_admission(monkeypatch):
                 httpx.Response(200, json={"results": [{"index": 0, "relevance_score": .9}] * 2})]
     for response in failures:
         with httpx.Client(transport=httpx.MockTransport(lambda _: response)) as client:
-            with pytest.raises(ValueError) as error:
+            with pytest.raises(RerankerProviderError) as error:
                 scorer("问题", docs, client=client)
+            assert error.value.code == ('http_401' if response.status_code == 401 else 'invalid_response')
             assert "test-secret" not in str(error.value)
+
+
+@pytest.mark.parametrize('payload', [{}, {'results':None}, {'results':{}}, {'results':[{}]}, ['unexpected'],
+                                     {'results':[{'index':0,'relevance_score':10**400}]}])
+def test_malformed_successful_response_has_a_recoverable_error(payload):
+    scorer = RerankerClient('https://rerank.example/v1/rerank', 'model', api_key='')
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200,json=payload))) as transport:
+        with pytest.raises(RerankerProviderError) as error:
+            scorer('question', [{'ref':'event:a','title':'A','body':'B'}], client=transport)
+    assert error.value.code == 'invalid_response'
+
+
+def test_provider_html_instead_of_json_is_not_echoed():
+    scorer = RerankerClient('https://rerank.example/v1/rerank', 'model', api_key='')
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, text='<html>private</html>'))) as client:
+        with pytest.raises(RerankerProviderError) as error:
+            scorer('question', [{'ref':'event:a','title':'A','body':'B'}], client=client)
+    assert error.value.code == 'invalid_response'
+    assert 'private' not in str(error.value)
 
 
 @pytest.mark.parametrize('failure,code',[(401,'http_401'),(429,'http_429'),('timeout','timeout')])

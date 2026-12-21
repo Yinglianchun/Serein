@@ -116,19 +116,26 @@ class RerankerClient:
                 raise RerankerProviderError(f'http_{response.status_code}', f"Reranker provider returned HTTP {response.status_code}; response body omitted")
             scores = RerankScores()
             seen = set()
-            for item in response.json()["results"]:
+            rows = response.json()["results"]
+            if not isinstance(rows, list):
+                raise ValueError("Expected a reranker result list")
+            for item in rows:
                 index, score = item["index"], item["relevance_score"]
                 if type(index) is not int or not 0 <= index < len(inputs):
-                    raise ValueError("Reranker returned an invalid document index")
+                    raise RerankerProviderError('invalid_response', "Reranker returned an invalid document index")
                 ref = owners[index]
                 if index in seen or type(score) not in (int, float) or not math.isfinite(score) or not 0 <= score <= 1:
-                    raise ValueError("Reranker returned duplicate results or an invalid relevance score")
+                    raise RerankerProviderError('invalid_response', "Reranker returned duplicate results or an invalid relevance score")
                 seen.add(index)
                 if ref not in scores or score > scores[ref]:
                     scores[ref] = score
                     if evidence[index] is not None:
                         scores.evidence[ref] = evidence[index]
             return scores
+        except RerankerProviderError:
+            raise
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise RerankerProviderError('invalid_response', "Reranker returned an invalid score response") from None
         except httpx.TimeoutException:
             raise RerankerProviderError('timeout', "Reranker provider request timed out") from None
         except httpx.HTTPError:
