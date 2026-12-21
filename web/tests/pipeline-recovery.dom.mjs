@@ -67,6 +67,15 @@ function held(kind='routing_evidence'){
     blocked_scopes:[{batch_id:'batch-synthetic',scope:'synthetic',hold_status:'needs_repair',repair_kind:kind,reason:'synthetic hold'}]};
 }
 
+test('waiting for an agent explains both ways forward without restarting the job',async()=>{
+  await render({status:'awaiting_agent',stage:'awaiting_agent',result:{role:'track_router'}});
+  assert.match(document.body.textContent,/不会启动执行器.*下载任务.*提交 JSON.*摘要页.*API/);
+  assert(button('下载 agent 任务'));
+  assert(!requests.some(row=>row.url.endsWith('/next')));
+  await render({status:'running',stage:'track_router'});
+  assert.doesNotMatch(document.body.textContent,/不会启动执行器/);
+});
+
 test('an upgraded isolated parent keeps rebuild confirmation scoped to that parent',async()=>{
   const value=held('runtime_contract');
   value.result.batch_id='pipeline:isolated-parent';

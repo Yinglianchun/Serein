@@ -205,6 +205,7 @@ export function PipelineSettings({onOpenSummary,active=true}) {
     {work&&<div aria-live="polite"><p>当前阶段：{stages[work.stage]||work.stage} · 本批已完成 {work.completed||0} 个步骤 · 已保存 {work.events??work.result?.events??0} 条 Event</p>
       {work.prompt_chars>0&&<p>本次提示词 {work.prompt_chars} 字符 · 超时 {work.timeout_seconds} 秒 · 第 {work.attempt||1} 次尝试</p>}
       {work.status==='interrupted'&&<p>任务已中断，可以继续。</p>}
+      {work.status==='awaiting_agent'&&<p>任务已准备好，正在等 Agent 返回结果。点“继续”不会启动执行器。没有接入执行器时，可下载任务，交给 Agent 处理后在下方提交 JSON。想让 Serein 自动调用模型，请到“摘要页”选择 API，配置归线、切分和 Event 写作模型并保存。</p>}
       {work.result?.note&&<p>{work.result.note}</p>}
       {work.result?.pending>0&&<p>本批仍有 {work.result.pending} 条原话等待后续处理。</p>}
       {work.result?.deferred>0&&<p>暂缓 {work.result.deferred} 条原话；其中 {work.result.protected_deferrals?.length||0} 条事件提案涉及已有内容保护。可对照原话与已有事件人工处理。</p>}
