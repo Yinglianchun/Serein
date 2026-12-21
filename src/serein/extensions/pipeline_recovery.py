@@ -409,6 +409,70 @@ def _recovery_chunks(data, max_chars):
     return result
 
 
+def _ignore_units(store, pending_id, batch, data, stable):
+    """A pending item may exclude only complete exchanges it owns in full."""
+    from . import pipeline as p
+    row = store.conn.execute("""SELECT source_ids_json FROM pipeline_pending_materials
+        WHERE id=? AND batch_id=? AND status='open' AND scope=?""",
+        (pending_id, batch['id'], batch['scope'])).fetchone()
+    ids = {m['id'] for m in stable}
+    if (not row or batch['status'] not in ('waiting_materials', 'paused_failure', 'needs_repair')
+            or not data.get('messages') or data.get('summary_upload_id') or data.get('isolated_groups')
+            or sorted(ids) != json.loads(row[0])):
+        raise Conflict('待办已变化或无法单独整理，请刷新后查看')
+    if (data.get('contract') != p.CONTRACT or data.get('routing_evidence_error')
+            or 'No bounded historical pre-routing Track frame:' in json.loads(batch['result_json'] or '{}').get('reason','')):
+        raise Conflict('此批需要先确认重建归线历史')
+    # Another unfinished group can publish routes for its entire frozen frame,
+    # even for messages it does not own. A Curator can also have read a pending
+    # item from a different session through a shared Track.
+    resumable = f"""(b.status IN ({p.UNFINISHED},'waiting_materials')
+        OR (b.status='done' AND EXISTS (SELECT 1 FROM pipeline_pending_materials pm
+            WHERE pm.batch_id=b.id AND pm.status IN ('open','running'))))"""
+    if store.conn.execute(f"""SELECT 1 FROM pipeline_batches b, json_each(b.input_json,'$.routing_messages') m
+            WHERE b.scope=? AND b.id NOT IN (?,?) AND {resumable}
+            AND json_extract(m.value,'$.id') IN (SELECT value FROM json_each(?)) LIMIT 1""",
+            (batch['scope'], batch['id'], data.get('isolation_parent') or '', row[0])).fetchone():
+        raise Conflict('另一个未完成的批次也在使用这些原话，请先处理该批次')
+    if store.conn.execute(f"""SELECT 1 FROM pipeline_batches b JOIN pipeline_jobs j ON j.batch_id=b.id
+            WHERE b.id<>? AND {resumable}
+            AND j.role LIKE 'event_curator:%' AND j.output_json IS NOT NULL AND
+            (json_extract(j.output_json,'$.context_request.pending_material_id')=?
+             OR ? IN (SELECT value FROM json_each(j.output_json,'$.adopt_pending_material_ids'))) LIMIT 1""",
+            (batch['id'], pending_id, pending_id)).fetchone():
+        raise Conflict('其他批次已读取这份待办，请先完成该批次')
+    frozen = {m['id']: m for m in data['routing_messages']}
+    if any(_message_key(frozen[m['id']]) != _message_key(m) for m in stable):
+        raise Conflict('待办原话内容与归线记录不一致')
+    for raw in store.conn.execute('SELECT * FROM raw_events WHERE id IN (SELECT value FROM json_each(?))', (row[0],)):
+        if p.task_message(raw)['metadata'] != frozen[raw['id']].get('metadata', {}):
+            raise Conflict('待办原话的对话信息已变化')
+    # Isolated children keep their siblings in the original Router frame.
+    # Never offer half an exchange or a parked tail as an independent choice.
+    units = []
+    for unit in p.dialogue_units(data['routing_messages']):
+        keys = [m['id'] for m in unit]
+        if ids.intersection(keys):
+            if not ids.issuperset(keys) or not p.dialogue_unit_is_complete(unit):
+                raise Conflict('待办范围不包含完整问答')
+            units.append(keys)
+    if len(units) < 2:
+        raise Conflict('只有一轮问答，若无需整理请使用整批跳过')
+    return units
+
+
+def preview_ignore_units(database, item):
+    if item['status'] != 'open' or item['batch_status'] not in ('waiting_materials', 'paused_failure', 'needs_repair'):
+        return
+    with Store(database, read_only=True) as store, store.transaction():
+        try:
+            batch, data, _, stable = _recovery_scope(store, item['batch_id'])
+            return _ignore_units(store, item['id'], batch, data, stable)
+        except (Conflict, KeyError, ValueError, TypeError):
+            # A stale or legacy record must still be readable.
+            return
+
+
 def recovery_preview(database, batch_id, max_input_chars=None):
     with Store(database, read_only=True) as store, store.transaction():
         batch, data, routing, stable = _recovery_scope(store, batch_id)
@@ -437,7 +501,8 @@ async def recover_batch(database, batch_id, action, confirm, max_input_chars=Non
     return await execute(database, 'pipeline', operation)
 
 
-def _rebuild(database, batch_id, *, recovery_action=None, max_input_chars=None, resume_pending_id=None):
+def _rebuild(database, batch_id, *, recovery_action=None, max_input_chars=None, resume_pending_id=None,
+             ignore_source_ids=None):
     from . import pipeline as p
     p.initialize(database)
     with Store(database) as store, store.transaction(immediate=True):
@@ -452,10 +517,18 @@ def _rebuild(database, batch_id, *, recovery_action=None, max_input_chars=None, 
         batch = store.conn.execute('SELECT rowid AS queue_order,* FROM pipeline_batches WHERE id=?',
                                    (batch_id,)).fetchone()
         if recovery_action:
-            batch, data, _, _ = _recovery_scope(store, batch_id)
+            batch, data, _, owned = _recovery_scope(store, batch_id)
+            if recovery_action == 'ignore':
+                units = _ignore_units(store, resume_pending_id, batch, data, owned)
+                ignored = set(ignore_source_ids)
+                chosen = {key for unit in units if ignored.issuperset(unit) for key in unit}
+                if not ignored or ignored != chosen:
+                    raise ValueError('只能忽略当前待办中的完整问答')
+                if len(ignored) == len(owned):
+                    raise ValueError('请至少保留一轮问答；若无需整理请使用整批跳过')
         elif batch is None or batch['status'] != 'needs_repair':
             raise Conflict('此批已不处于待修复状态，请刷新后确认')
-        if resume_pending_id is not None and not store.conn.execute(
+        if recovery_action != 'ignore' and resume_pending_id is not None and not store.conn.execute(
                 "SELECT 1 FROM pipeline_pending_materials WHERE id=? AND batch_id=? AND status='open' AND kind='unrouted'",
                 (resume_pending_id,batch_id)).fetchone():
             raise Conflict('待办已被领取或完成，请刷新')
@@ -542,7 +615,31 @@ def _rebuild(database, batch_id, *, recovery_action=None, max_input_chars=None, 
             audit.update(completed_batch_ids=completed_children,superseded_child_batch_ids=[c['id'] for c in retired_children])
         if fresh.get('recovery_downgrade'):
             audit['recovery_downgrade'] = fresh['recovery_downgrade']
-        if recovery_action == 'skip':
+        if recovery_action == 'ignore':
+            # Retire the old route cache for the entire frame before excluding
+            # anything. The next Router must never reuse the original plan.
+            fresh['resume_target_ids'] = sorted(p.pending_materials._reserved_targets(store.conn, batch_id))
+            # A failed extension may already have advanced an existing Track
+            # to the ignored reply. Its higher ID would otherwise outlive the
+            # shorter replacement. Leave newer unrelated anchors untouched.
+            for card in fresh['tracks']:
+                current = store.conn.execute('SELECT card_json FROM pipeline_tracks WHERE id=?',
+                                             (card['track_id'],)).fetchone()
+                if current and ignored.intersection(json.loads(current[0]).get('recent_source_message_ids', [])):
+                    tracks.persist(store.conn, [card], data['scope'])
+            for key in ('messages', 'routing_messages', 'parked'):
+                fresh[key] = [m for m in fresh.get(key, []) if m['id'] not in ignored]
+            remaining = [m['id'] for m in fresh['messages']]
+            store.conn.executemany("INSERT INTO raw_processing VALUES (?,?,'manual_ignore')",
+                                   [(key, batch_id) for key in sorted(ignored)])
+            store.conn.execute("""UPDATE pipeline_pending_materials SET source_ids_json=?,kind='unrouted'
+                WHERE id=?""", (encode(sorted(remaining)), resume_pending_id))
+            store.conn.execute("INSERT INTO pipeline_batches(id,scope,input_json,status) VALUES (?,?,?,'pending')",
+                               (replacement, data['scope'], encode(fresh)))
+            audit.update(recovery_action='ignore', source_message_ids=sorted(ignored))
+            result = {'status': 'resumed', 'batch_id': replacement, 'ignored_originals': len(ignored),
+                      'remaining_originals': len(remaining)}
+        elif recovery_action == 'skip':
             completed = {'status': 'processed', 'batch_id': replacement, 'completed_at': now(), 'events': 0,
                          'processed_originals': len(stable), 'skipped': len(stable), 'manual_skip': True, 'pending': 0}
             for raw_id in stable:

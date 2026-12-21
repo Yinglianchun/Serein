@@ -24,6 +24,7 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
   const [items,setItems]=useState([]),[error,setError]=useState(''),[busy,setBusy]=useState(false),[detail,setDetail]=useState(null);
   const [preview,setPreview]=useState(null),[limit,setLimit]=useState(5000),[notice,setNotice]=useState('');
   const [observedWork,setObservedWork]=useState(null),[loadingId,setLoadingId]=useState(null),[focusRaw,setFocusRaw]=useState(null);
+  const [excluded,setExcluded]=useState([]);
   const readSequence=useRef(0),material=useRef(null);
   const workStatus=(work??observedWork)?.status;
   const pipelineNotice={
@@ -53,7 +54,7 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
     if(!detail||!material.current)return;
     const target=focusRaw===null?material.current:[...material.current.querySelectorAll('[data-raw-id]')].find(node=>node.dataset.rawId===String(focusRaw));
     if(!target)return;
-    const full=target.querySelector('details');if(full)full.open=true;
+    if(focusRaw!==null){const full=target.querySelector('details');if(full)full.open=true;}
     // Scroll only the reading pane/current settings page, never the horizontal
     // settings carousel or the document underneath it.
     let anchor=target;
@@ -66,6 +67,7 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
     target.focus({preventScroll:true});
   },[detail,focusRaw]);
   async function read(id,rawId=null){
+    setExcluded([]);setPreview(null);setNotice('');
     const sequence=++readSequence.current;setLoadingId(id);setDetail(null);setError('');
     try{const result=await call('pending/'+id);if(sequence===readSequence.current){setFocusRaw(rawId);setDetail(result);}}
     catch(e){if(sequence===readSequence.current)setError(e.message);}
@@ -84,11 +86,18 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
     catch(e){setNotice(message+' 后续整理未启动：'+e.message);}
     const status=await call('status');accept(status);onChange?.(status);
   }
-  async function resume(id,replan=false){
+  async function resume(id,replan=false,ignoreIds=null){
     if(busy||running)return;setBusy(true);setError('');setNotice('');
     try{
-      const result=await call('resume-pending',{pending_id:id,replan});
+      const result=await call('resume-pending',ignoreIds
+        ?{pending_id:id,batch_id:detail.batch_id,ignore_source_ids:ignoreIds,confirm:'IGNORE_PIPELINE_ORIGINALS'}
+        :{pending_id:id,replan});
       if(result.status!=='resumed')throw new Error('整理正在运行，请稍后再试。');
+      if(ignoreIds){
+        setExcluded([]);
+        await continueWork(`已忽略 ${result.ignored_originals} 条原话，剩余 ${result.remaining_originals} 条重新整理。原话已保留。`);
+        return;
+      }
       await continueWork(replan?'已重建这批材料的整理方案，旧记录保留。':'已恢复这批材料，成功阶段保留。');
     }catch(e){setError(e.message);}finally{setBusy(false);}
   }
@@ -120,6 +129,10 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
   }
   const open=items.filter(item=>['open','running'].includes(item.status));
   const finished=items.filter(item=>!['open','running'].includes(item.status));
+  const units=detail?.ignore_units&&open.some(item=>item.id===detail.id&&item.batch_id===detail.batch_id&&item.status==='open')
+    ?detail.ignore_units:[];
+  const byFirst=new Map(units.map(unit=>[unit[0],unit]));
+  const ignored=new Set(units.filter(unit=>excluded.includes(unit[0])).flat());
   const lastOutput=detail?.last_attempt||detail?.last_error;
   const attempts=(work??observedWork)?.attempts||[];
   const attemptBatch=attempts.length?items.find(item=>item.batch_id===attempts[0].batch_id):null;
@@ -139,6 +152,7 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
       let waitMessage=pipelineNotice;
       if(item.status==='running'&&workStatus!=='queued')waitMessage='本批已在处理中，请等待状态更新。';
       if(busy)waitMessage='正在处理刚才的操作，请稍候…';
+      if(!waitMessage&&ignored.size>0&&detail.id===item.id)waitMessage='请在下方核对要忽略的问答，或清空选择。';
       const recoveryDisabled=Boolean(waitMessage);
       return <article key={item.id} className="pending-material" aria-label={`待办 ${item.id}`}><h4>待办 {item.id} · {item.resume_requires_replan?'已切分，等待后续材料':item.kind==='writing'?'已切分待补写':'待归线／切分修复'}</h4>
       <p>{item.summary||'归线尚未完成'} · {item.originals} 条原话 · {item.original_chars.toLocaleString()} 字符</p>
@@ -182,10 +196,28 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
         </div>}
       <h5>这一批原话</h5>
       <p className="pending-material__meta">按原话顺序展示，长消息可展开全文。{detail.originals??detail.messages.length} 条 · {detail.original_chars?.toLocaleString()??'—'} 字符。</p>
-      <div className="pending-originals">{detail.messages.map((message,index)=><article key={message.id??index} data-raw-id={message.id} tabIndex={-1}>
+      {units.length>0&&<p className="pending-material__reason">混入了客户端指令？勾选要忽略的问答，同一轮的回复会一起选中。确认前可取消勾选。</p>}
+      <div className="pending-originals" data-selectable={units.length>0}>{detail.messages.map((message,index)=><article key={message.id??index} data-raw-id={message.id}
+        className={ignored.has(message.id)?'pending-excluded':undefined} tabIndex={-1}>
+        {byFirst.has(message.id)&&<label className="pending-exclusion">
+          <input type="checkbox" disabled={busy||running} checked={ignored.has(message.id)}
+            aria-label={`忽略从原话 ${message.id} 开始的这轮问答`}
+            onChange={event=>{const checked=event.target.checked;
+              setExcluded(current=>checked?[...current,message.id]:current.filter(id=>id!==message.id));}}/>
+          忽略这轮 · {byFirst.get(message.id).length} 条
+        </label>}
         <header><strong>{roleNames[message.role]||message.role||'原话'} · raw:{message.id??'—'}</strong><span>{dateLabel(message.created_at)}{message.metadata?.timestamp_source==='import_time'?' · 导入记录时间':''}</span></header>
         {(message.content||'').length>1200?<details><summary>{message.content.slice(0,160)}… · 展开完整原话（{message.content.length.toLocaleString()} 字符）</summary><pre>{message.content}</pre></details>:<pre>{message.content||'（此条没有文字正文）'}</pre>}
       </article>)}</div>
+      {ignored.size>0&&<div className="pending-recovery" role="region" aria-label="核对要忽略的问答">
+        <p role="status">已选 {excluded.length} 轮，共 {ignored.size} 条原话（编号 {[...ignored].join('、')}）。</p>
+        {excluded.length===units.length?<p>请至少保留一轮。若整批都不需要整理，请清空选择，使用待办上的“跳过”。</p>
+          :<p>确认后，这些原话仍可查阅，但不再参与 Event 整理，无法撤销。其余 {units.length-excluded.length} 轮会重新归线，可能产生模型费用。</p>}
+        <div className="settings-actions">
+          <button type="button" disabled={busy||running||excluded.length===units.length} onClick={()=>resume(detail.id,false,[...ignored])}>确认忽略并继续</button>
+          <button type="button" className="settings-link" disabled={busy} onClick={()=>setExcluded([])}>清空选择</button>
+        </div>
+      </div>}
       <h5>{lastOutput?.error?'最后一次错误输出':'最后一次模型输出'}</h5>
       {lastOutput?<><p>{stageName(lastOutput.role)} · {displayPipelineReason(lastOutput.error)||'已返回结果'}{lastOutput.created_at?` · ${dateLabel(lastOutput.created_at)}`:''}</p>
         {lastOutput.output_text?<pre className="pending-output">{lastOutput.output_text}</pre>:<p>这次没有收到模型输出正文，错误记录已保留。</p>}</>:<p>这批还没有模型返回记录。</p>}

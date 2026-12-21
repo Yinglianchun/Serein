@@ -198,6 +198,15 @@ def pending_session_messages(conn, source, session, filters, *, timing_only=Fals
             return
 
 
+def _recent_context(conn, first):
+    return [task_message(row) for row in conn.execute("""
+        SELECT r.* FROM raw_events r WHERE source=? AND session_id=? AND id<?
+        AND julianday(created_at)<=julianday(?) AND NOT EXISTS (
+            SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id AND p.outcome='manual_ignore')
+        ORDER BY id DESC LIMIT 6""",
+        (first['source'],first['original_session_id'],first['id'],first['created_at']))][::-1]
+
+
 def new_batch(database,include_recent,clock=None,*,retry_repair=False):
     policy=read_settings(database)['pipeline']
     current=(clock or datetime.now(timezone.utc)).astimezone(TZ)
@@ -231,9 +240,7 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                         old_data.update(tracks=tracks,next_track_ordinal=ordinal)
                     except RoutingRecoveryError as error:
                         old_data['routing_evidence_error']=str(error)
-                    old_data['recent']=[task_message(row) for row in store.conn.execute(
-                        'SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',
-                        (first['source'],first['original_session_id'],first['id'],first['created_at']))][::-1]
+                    old_data['recent']=_recent_context(store.conn,first)
                     store.conn.execute('UPDATE pipeline_batches SET input_json=? WHERE id=?',(encode(old_data),old['id']))
                     return {**dict(old),'input_json':encode(old_data)}
                 return dict(old)
@@ -326,7 +333,7 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                     except RoutingRecoveryError as error:
                         tracks=[];ordinal=track_state.next_ordinal(scope,[{'track_id':row[0]} for row in store.conn.execute('SELECT id FROM pipeline_tracks')])
                         routing_error=str(error)
-                recent=[task_message(row) for row in store.conn.execute('SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',(source,session,eligible[0]['id'],eligible[0]['created_at']))][::-1]
+                recent=_recent_context(store.conn,eligible[0])
                 data={'contract':CONTRACT,'runtime_revision':runtime_revision(),'input_policy':policy,'messages':stable,'parked':parked,'routing_messages':eligible,'tracks':tracks,'next_track_ordinal':ordinal,'scope':scope,'source':source,'recent':recent,'day':watermark.date().isoformat(),'settlement_watermark':watermark.isoformat()}
                 if routing_error:data['routing_evidence_error']=routing_error
                 key='pipeline:'+digest(encode(data))
@@ -2291,7 +2298,7 @@ async def _flush_routes_frozen(database):
                 except RoutingRecoveryError as error:
                     tracks=[];ordinal=track_state.next_ordinal(scope,[{'track_id':row[0]} for row in store.conn.execute('SELECT id FROM pipeline_tracks')])
                     routing_error=str(error)
-            recent=[task_message(r) for r in store.conn.execute('SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',(source,session,messages[0]['id'],messages[0]['created_at']))][::-1]
+            recent=_recent_context(store.conn,messages[0])
             data={'contract':CONTRACT,'runtime_revision':runtime_revision(),'input_policy':config['policy'],'routing_messages':messages,'tracks':tracks,'next_track_ordinal':ordinal,'scope':scope,'recent':recent,'day':current.astimezone(TZ).date().isoformat()}
             if routing_error:data['routing_evidence_error']=routing_error
             key='route:'+digest(encode(data));batch={'id':key,'scope':scope,'input_json':encode(data)}

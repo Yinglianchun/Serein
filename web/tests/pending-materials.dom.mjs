@@ -16,7 +16,7 @@ const directory=await mkdtemp(join(tmpdir(),'serein-pending-dom-'));
 const output=await build({stdin:{contents:`import React,{act} from 'react';import {createRoot} from 'react-dom/client';import {PendingMaterials} from './src/components/PendingMaterials.jsx';export {act};export function mount(work){const root=createRoot(document.getElementById('root'));root.render(<PendingMaterials work={work}/>);return root;}`,resolveDir:webRoot,loader:'jsx'},jsx:'automatic',bundle:true,platform:'node',format:'esm',write:false,define:{'process.env.NODE_ENV':'"development"'}});
 const path=join(directory,'bundle.mjs');await writeFile(path,output.outputFiles[0].text);
 const {act,mount}=await import(pathToFileURL(path));let root,busy=false,skipped=false;const requests=[];
-let resolution;
+let resolution,ignoreUnits;
 const item={id:17,batch_id:'synthetic',status:'open',kind:'writing',reason:'Synthetic writer failure',summary:'Book club',originals:2,original_chars:100,can_skip:true,
   locator:{source:'synthetic',session_id:'book-chat',first_at:'2025-01-01T00:00:00Z',last_at:'2025-01-01T00:01:00Z',first_raw_id:101,last_raw_id:102,preview:'FIRST_SNIPPET',longest_message:{id:102,role:'assistant',chars:2000}},
   resolved_event_ids:[],last_attempt:{role:'event_writer:0:0',error:'Synthetic error',output_chars:20}};
@@ -25,7 +25,7 @@ globalThis.fetch=async(url,options={})=>{
   if(url.endsWith('/pending/17'))result={id:17,batch_id:'synthetic',resolution,messages:[{id:101,role:'user',content:'SYNTHETIC_ORIGINAL'},
     {id:102,role:'assistant',content:'L'.repeat(2000)}],last_attempt:{id:2,output_text:'SYNTHETIC_LATEST_OUTPUT'},
     last_error:{id:1,error:'Synthetic earlier error',output_text:'SYNTHETIC_BAD_OUTPUT'}};
-  else if(url.endsWith('/resume-pending'))result={status:busy?'busy':'resumed'};
+  else if(url.endsWith('/resume-pending'))result={status:busy?'busy':'resumed',ignored_originals:2,remaining_originals:2};
   else if(url.endsWith('/resolve-pending'))result={status:'resolved'};
   else if(url.endsWith('/next'))result={status:'queued'};
   else if(url.endsWith('/status'))result={pending_materials:[{...item,status:skipped?'resolved_skipped':'resolved',resolved_event_ids:skipped?[]:['event-synthetic']}]};
@@ -33,6 +33,10 @@ globalThis.fetch=async(url,options={})=>{
   else if(url.endsWith('/rebatch'))result={status:'rebatched'};
   else if(url.endsWith('/skip-batch')){skipped=true;result={status:'skipped_batch',skipped_originals:2};}
   else throw new Error('Unexpected request '+url);
+  if(ignoreUnits&&result.messages){
+    result.ignore_units=ignoreUnits;
+    result.messages.push({id:103,role:'user',content:'内部检查'},{id:104,role:'assistant',content:'[PASS]'});
+  }
   return {ok:true,json:async()=>structuredClone(result)};
 };
 const button=text=>[...document.querySelectorAll('button')].find(node=>(node.getAttribute("aria-label")||node.textContent)===text);
@@ -80,6 +84,39 @@ test('verified disposition needs confirmation and refreshes without scheduling a
     assert.match(document.body.textContent,/已结清待办 17/);
   }finally{resolution=undefined;}
 });
+test('only complete exchanges can be excluded after a local preview',async()=>{
+  ignoreUnits=[[101,102],[103,104]];
+  const choices=()=>[...document.querySelectorAll('.pending-exclusion input')];
+  const toggle=async n=>act(async()=>{choices()[n].click();});
+  try{
+    await render('running');await click('查看原话与最后输出');
+    assert(choices().every(node=>node.disabled));
+    await render('idle');await click('查看原话与最后输出');
+    assert.equal(choices().length,2);
+    assert(!document.querySelector('.pending-material-detail .settings-disclosure').open);
+    await toggle(1);
+    assert.deepEqual([...document.querySelectorAll('.pending-excluded')].map(n=>n.dataset.rawId),['103','104']);
+    assert(button('从失败步骤继续').disabled);
+    await toggle(0);
+    assert(button('确认忽略并继续').disabled);
+    await click('清空选择');
+    assert(!button('确认忽略并继续'));
+    assert(!button('从失败步骤继续').disabled);
+    await toggle(1);
+    assert.equal(requests.length,1);
+    busy=true;await click('确认忽略并继续');
+    assert(!requests.some(r=>r.url.endsWith('/next')));
+    assert(choices()[1].checked);
+    busy=false;await click('确认忽略并继续');
+    assert.deepEqual(requests.slice(-3),[
+      {url:'/__serein/pipeline/resume-pending',body:{pending_id:17,batch_id:'synthetic',ignore_source_ids:[103,104],confirm:'IGNORE_PIPELINE_ORIGINALS'}},
+      {url:'/__serein/pipeline/next',body:{include_recent:true}},
+      {url:'/__serein/pipeline/status',body:null}
+    ]);
+    assert.match(document.body.textContent,/已忽略 2 条原话，剩余 2 条重新整理/);
+  }finally{busy=false;ignoreUnits=undefined;}
+});
+
 test('continuing a pending item sends its id and starts work only after resume',async()=>{
   await render();await click('从失败步骤继续');assert.deepEqual(requests[0].body,{pending_id:17,replan:false});assert(requests.some(r=>r.url.endsWith('/next')));assert.match(document.body.textContent,/event-synthetic/);
 });

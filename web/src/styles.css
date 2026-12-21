@@ -7742,6 +7742,11 @@ label:has(input:focus-visible) {
 .pending-originals { max-height: 32rem; overflow-y: auto; overscroll-behavior: contain; border-block: 1px solid var(--line); }
 .pending-originals article { padding: 16px 4px; border-bottom: 1px solid var(--line); }
 .pending-originals article:last-child { border-bottom: 0; }
+.pending-originals[data-selectable="true"] article { padding-inline: 12px; }
+.pending-originals .pending-excluded { background: #f0f4f1; box-shadow: inset 3px 0 #657a72; }
+.pending-exclusion { display: inline-flex; align-items: center; min-height: 44px; gap: 8px; cursor: pointer; font-size: 14px; }
+.pending-exclusion input { width: 18px; height: 18px; margin: 0; accent-color: #365c50; }
+.pending-exclusion:has(:disabled) { cursor: not-allowed; }
 .pending-originals article:focus-visible, .pending-material-detail:focus-visible { outline: 2px solid #657a72; outline-offset: -2px; }
 .pending-originals article > header { font-size: 12px; line-height: 1.8; color: var(--muted); }
 .pending-originals article > header strong { color: var(--ink); font-weight: 500; }

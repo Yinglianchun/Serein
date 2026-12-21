@@ -143,10 +143,13 @@ def routes(settings,auth):
     @router.get('/v1/pipeline/pending/{pending_id}')
     def pending_detail(pending_id:int):
         from ..extensions.pipeline_pending import detail
+        from ..extensions.pipeline_recovery import preview_ignore_units
         from ..extensions.pending_resolution import preview
         item=detail(settings.database,pending_id)
         if resolution:=preview(settings.database,item):
             item['resolution']=resolution
+        elif units:=preview_ignore_units(settings.database,item):
+            item['ignore_units']=units
         return item
 
     @router.post('/v1/pipeline/resolve-pending')
@@ -160,6 +163,19 @@ def routes(settings,auth):
         from ..work_tasks import execute
         pending_id=body.get('pending_id');replan=body.get('replan',False)
         if type(pending_id) is not int or type(replan) is not bool:raise ValueError('待办编号与重新切分选项无效')
+        if body.keys()-{'pending_id','replan'}:
+            from ..extensions.pipeline_recovery import _rebuild
+            ids=body.get('ignore_source_ids')
+            if (body.keys()-{'pending_id','batch_id','ignore_source_ids','confirm','replan'} or replan
+                    or body.get('confirm')!='IGNORE_PIPELINE_ORIGINALS'
+                    or not isinstance(body.get('batch_id'),str) or not body['batch_id']
+                    or not isinstance(ids,list) or not ids or any(type(i) is not int or i<1 for i in ids)
+                    or len(set(ids))!=len(ids)):
+                raise ValueError('请核对本次要忽略的问答并明确确认')
+            async def ignore():
+                return _rebuild(settings.database,body['batch_id'],recovery_action='ignore',
+                                resume_pending_id=pending_id,ignore_source_ids=ids)
+            return await execute(settings.database,'pipeline',ignore)
         async def operation():return resume(settings.database,pending_id,replan=replan)
         return await execute(settings.database,'pipeline',operation)
 

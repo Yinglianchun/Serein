@@ -323,6 +323,146 @@ def rows(settings, table):
         return [tuple(row) for row in store.conn.execute('SELECT * FROM '+table+' ORDER BY rowid')]
 
 
+def test_ignore_selected_exchanges_rebuilds_remaining_and_keeps_archive(settings):
+    batch_id = failed(settings, tail=True)
+    client = TestClient(create_app(settings, token='synthetic', live=True), headers={'Authorization': 'Bearer synthetic'})
+    item, = client.get('/v1/pipeline/status').json()['pending_materials']
+    path = '/v1/pipeline/pending/'+str(item['id'])
+    detail = client.get(path).json()
+    assert detail['ignore_units'] == [[1,2],[3,4],[5,6],[7,8]]
+    originals, jobs = rows(settings, 'raw_events'), rows(settings, 'pipeline_jobs')
+    body = {'pending_id': item['id'], 'batch_id': batch_id, 'ignore_source_ids': [3,4,7,8],
+            'confirm': 'IGNORE_PIPELINE_ORIGINALS'}
+    response = client.post('/v1/pipeline/resume-pending', json=body)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result['status'] == 'resumed' and result['ignored_originals'] == result['remaining_originals'] == 4
+    assert rows(settings, 'pipeline_jobs') == jobs
+    assert rows(settings, 'raw_events') == originals
+    assert rows(settings, 'raw_processing') == [(i, batch_id, 'manual_ignore') for i in (3,4,7,8)]
+    assert not rows(settings, 'pipeline_routes') and not rows(settings, 'pipeline_route_provenance')
+    updated = client.get(path).json()
+    assert updated['batch_id'] == result['batch_id'] and updated['status'] == 'running'
+    assert [m['id'] for m in updated['messages']] == [1,2,5,6]
+    assert 'ignore_units' not in updated
+    assert client.post('/v1/pipeline/resume-pending', json=body).is_client_error
+    calls = []
+    async def run(role, request):
+        if role == 'track_router':
+            calls.append([m['id'] for m in request['messages']])
+        return short_output(role, request)
+    finished = asyncio.run(p.advance(settings.database, include_recent=True, runner=run))
+    assert finished['processed_originals'] == 4 and finished['events'] == 1
+    assert calls == [[1,2,5,6,9]]  # The unpaired tail remains parked.
+    with Store(settings.database, read_only=True) as store:
+        assert {r[0] for r in store.conn.execute('SELECT message_id FROM fact_event_sources')} == {
+            'failed-0','failed-1','failed-4','failed-5'}
+        assert not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=9').fetchone()
+    seed(settings, start=9, count=0, tail=True)
+    upcoming = json.loads(p.new_batch(settings.database, True)['input_json'])
+    assert [m['id'] for m in upcoming['messages']] == [9,10]
+    assert [m['id'] for m in upcoming['recent']] == [1,2,5,6]
+
+
+def test_ignore_requires_complete_current_selection_and_explicit_consent(settings):
+    batch_id = failed(settings, tail=True)
+    client = TestClient(create_app(settings, token='synthetic', live=True), headers={'Authorization': 'Bearer synthetic'})
+    item, = client.get('/v1/pipeline/status').json()['pending_materials']
+    body = {'pending_id': item['id'], 'batch_id': batch_id, 'ignore_source_ids': [1,2],
+            'confirm': 'IGNORE_PIPELINE_ORIGINALS'}
+    tables = ('pipeline_batches','pipeline_pending_materials','pipeline_routes','raw_processing')
+    before = [rows(settings, table) for table in tables]
+    for changes in [{'ignore_source_ids': ids} for ids in (None, [], [True,2], [1,1,2], [1], [7,8,9],
+                                                          [11,12], list(range(1,9)))] + [
+            {'pending_id': 20}, {'batch_id': 'missing'}, {'replan': True}, {'confirm': 'SKIP_PIPELINE_BATCH'}]:
+        assert client.post('/v1/pipeline/resume-pending', json={**body, **changes}).is_client_error
+        assert [rows(settings, table) for table in tables] == before
+    for key in ('batch_id','ignore_source_ids','confirm'):
+        assert client.post('/v1/pipeline/resume-pending', json={k:v for k,v in body.items() if k != key}).is_client_error
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE raw_events SET text='changed synthetic value' WHERE id=3")
+    assert 'ignore_units' not in client.get('/v1/pipeline/pending/'+str(item['id'])).json()
+    assert client.post('/v1/pipeline/resume-pending', json=body).is_client_error
+    assert [rows(settings, table) for table in tables] == before
+
+
+def test_ignore_isolated_failure_leaves_committed_sibling_intact(settings):
+    parent, item, saved = isolated_failed(settings)
+    client = TestClient(create_app(settings, token='synthetic', live=True), headers={'Authorization': 'Bearer synthetic'})
+    assert client.get('/v1/pipeline/pending/'+str(item['id'])).json()['ignore_units'] == [[1,2],[3,4]]
+    body = {'pending_id': item['id'], 'batch_id':item['batch_id'], 'ignore_source_ids':[1,2],
+            'confirm':'IGNORE_PIPELINE_ORIGINALS'}
+    response=client.post('/v1/pipeline/resume-pending',json=body)
+    assert response.status_code==200,response.text
+    assert response.json()['remaining_originals']==2
+    finish_recovery(settings)
+    with Store(settings.database,read_only=True) as store:
+        assert [dict(store.conn.execute('SELECT * FROM fact_events WHERE item_id=?',(old['item_id'],)).fetchone())
+                for old in saved]==saved
+        assert [tuple(r) for r in store.conn.execute('SELECT raw_id,outcome FROM raw_processing ORDER BY raw_id')]==[
+            (1,'manual_ignore'),(2,'manual_ignore'),(3,'settled'),(4,'settled'),(5,'settled'),(6,'settled')]
+
+
+def test_ignore_cannot_invalidate_another_failed_group(settings):
+    parent, item, _ = isolated_failed(settings, both=True)
+    client = TestClient(create_app(settings, token='synthetic', live=True), headers={'Authorization':'Bearer synthetic'})
+    path = '/v1/pipeline/pending/'+str(item['id'])
+    body = {'pending_id':item['id'], 'batch_id':item['batch_id'], 'ignore_source_ids':[1,2],
+            'confirm':'IGNORE_PIPELINE_ORIGINALS'}
+    before = rows(settings, 'pipeline_batches')
+    assert 'ignore_units' not in client.get(path).json()
+    assert client.post('/v1/pipeline/resume-pending', json=body).is_client_error
+    assert rows(settings, 'pipeline_batches') == before
+
+
+def test_ignore_trailing_reply_restores_previous_track_before_rerouting(settings):
+    seed(settings, count=1, size=20)
+    assert asyncio.run(p.advance(settings.database,include_recent=True,runner=short_runner))['events']==1
+    previous=rows(settings,'pipeline_tracks')
+    seed(settings,start=2,count=2,size=20)
+    async def broken(role, request):
+        if role=='event_curator':
+            raise OSError('Synthetic interrupted extension')
+        return short_output(role,request)
+    for _ in range(2):
+        with pytest.raises(OSError):
+            asyncio.run(p.advance(settings.database,include_recent=True,runner=broken))
+    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=broken))
+    assert result['status']=='retained'
+    assert json.loads(rows(settings,'pipeline_tracks')[0][2])['recent_source_message_ids']==[6]
+    client=TestClient(create_app(settings,token='synthetic',live=True),headers={'Authorization':'Bearer synthetic'})
+    item,=client.get('/v1/pipeline/status').json()['pending_materials']
+    body={'pending_id':item['id'],'batch_id':item['batch_id'],'ignore_source_ids':[5,6],
+          'confirm':'IGNORE_PIPELINE_ORIGINALS'}
+    response=client.post('/v1/pipeline/resume-pending',json=body)
+    assert response.status_code==200,response.text
+    assert rows(settings,'pipeline_tracks')==previous
+    finish_recovery(settings)
+    assert json.loads(rows(settings,'pipeline_tracks')[0][2])['recent_source_message_ids']==[4]
+
+
+def test_ignore_respects_other_curator_reads_and_changed_envelopes(settings):
+    batch_id = failed(settings)
+    client = TestClient(create_app(settings, token='synthetic', live=True), headers={'Authorization':'Bearer synthetic'})
+    item, = client.get('/v1/pipeline/status').json()['pending_materials']
+    path = '/v1/pipeline/pending/'+str(item['id'])
+    body = {'pending_id':item['id'], 'batch_id':batch_id, 'ignore_source_ids':[1,2],
+            'confirm':'IGNORE_PIPELINE_ORIGINALS'}
+    assert client.get(path).json()['ignore_units'][0] == [1,2]
+    with Store(settings.database) as store:
+        store.conn.execute("INSERT INTO pipeline_batches(id,scope,input_json,status) VALUES ('other','elsewhere','{}','waiting_materials')")
+        store.conn.execute("INSERT INTO pipeline_jobs VALUES ('other-job','other','event_curator:0','{}',?)",
+                           (encode({'context_request':{'pending_material_id':item['id']}}),))
+    assert 'ignore_units' not in client.get(path).json()
+    assert client.post('/v1/pipeline/resume-pending', json=body).is_client_error
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE pipeline_batches SET status='superseded_repair' WHERE id='other'")
+        store.conn.execute("UPDATE raw_events SET metadata_json=json_set(metadata_json,'$.proactive',1) WHERE id=2")
+    assert 'ignore_units' not in client.get(path).json()
+    assert client.post('/v1/pipeline/resume-pending', json=body).is_client_error
+    assert not rows(settings, 'raw_processing')
+
+
 def test_skip_preserves_sources_jobs_events_and_allows_later_same_chat(settings):
     seed(settings, count=1, session='published')
     assert asyncio.run(p.advance(settings.database, include_recent=True, runner=short_runner))['events'] == 1
