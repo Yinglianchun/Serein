@@ -309,12 +309,13 @@ def routes(settings, services, auth):
                 resume_snapshot = await asyncio.to_thread(chat_resume.retained, services, window_id, incoming, context)
                 if resume_snapshot:
                     messages, retained_anchor = chat_resume.mark_retained_anchor(messages, resume_snapshot, context)
+            if resume_query is not None:
+                messages = chat_resume.remove_command(messages, context)
             if query:
                 messages, stable, activity, _ = context._rewrite_operit_context_for_forward(messages)
             resume_context = ''
             if resume_query is not None:
                 recall_state = 'resume'
-                messages = chat_resume.remove_command(messages, context)
                 query = resume_query
                 try:
                     resume_context, resume_items = await asyncio.to_thread(chat_resume.load_context, services, window_id)

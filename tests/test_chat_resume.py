@@ -154,6 +154,75 @@ def test_resume_only_multimodal_and_external_context(chat):
     assert '后面的话' in json.dumps(payloads[-1], ensure_ascii=False)
 
 
+@pytest.mark.parametrize('operit', [False, True])
+@pytest.mark.parametrize('content', [
+    '<worldbook><entry>Remember /resume example</entry></worldbook>\n/resume',
+    '/resume<attachment filename="note.txt">Keep /resume as example</attachment>',
+    '/resume <attachment filename="note.txt">Keep /resume as example</attachment>',
+    '/resume<attachment filename="Time: synthetic" id="message_insert_extra_bundle_1">【当前时间】\nSynthetic time</attachment>',
+    [{'type':'text', 'text':'<worldbook>Example /resume</worldbook>'},
+     {'type':'text', 'text':'/resume'},
+     {'type':'text', 'text':'<attachment filename="note.txt">Keep attachment</attachment>'}],
+])
+def test_resume_only_with_client_envelopes(chat, content, operit):
+    settings, client, payloads = chat
+    save_settings(settings.database, {'upstream':{'operit_enabled':operit}})
+    options = {'window_id':'operit-resume', 'memory':False}
+    messages = [{'role':'user','content':content}]
+    response = post(client, messages, serein=options)
+    assert response.status_code == 200, response.text
+    assert response.headers['x-serein-resume'] == 'loaded'
+    serialized = json.dumps(payloads[-1], ensure_ascii=False)
+    assert serialized.count(chat_resume.DEFAULT_MESSAGE) == 1
+    assert serialized.count('Serein resume:') == 1
+    assert serialized.count('/resume') == str(content).count('/resume') - 1
+    if 'Keep /resume' in str(content):
+        assert 'Keep /resume as example' in serialized
+    reopened = TestClient(create_app(settings, token='synthetic', live=True), headers={'Authorization':'Bearer synthetic'})
+    response = post(reopened, messages + [{'role':'assistant','content':'Synthetic reply'},
+                    {'role':'user','content':'接着聊'}], serein=options)
+    assert response.status_code == 200, response.text
+    assert response.headers['x-serein-resume'] == 'loaded'
+    retained = json.dumps(payloads[-1], ensure_ascii=False)
+    assert retained.count(chat_resume.DEFAULT_MESSAGE) == retained.count('Serein resume:') == 1
+    assert retained.count('/resume') == serialized.count('/resume')
+    assert chat_resume.ANCHOR_KEY not in retained
+
+
+@pytest.mark.parametrize('content', [
+    '<worldbook><entry>/resume inside the worldbook</entry></worldbook>\n'
+    '/resume 解释 /resume 命令<attachment filename="Time: synthetic">【当前时间】\nSynthetic time</attachment>',
+    [{'type':'text','text':'<worldbook><entry>'},
+     {'type':'text','text':'/resume inside the worldbook'},
+     {'type':'text','text':'</entry></worldbook>'},
+     {'type':'input_text','input_text':'/resume'},
+     {'type':'text','text':'解释 /resume 命令'}],
+])
+def test_resume_only_removes_projected_command_not_other_occurrences(chat, content):
+    _, client, payloads = chat
+    worldbook = '<worldbook><entry>Do not run /resume here</entry></worldbook>'
+    messages = [{'role':'user','content':content}, {'role':'user','content':worldbook}]
+    response = post(client, messages, serein={'memory':False})
+    assert response.status_code == 200 and response.headers['x-serein-resume'] == 'loaded'
+    sent = payloads[-1]['messages']
+    assert sent[-1] == messages[-1]
+    serialized = json.dumps(sent[0], ensure_ascii=False)
+    assert '/resume inside the worldbook' in serialized
+    assert '解释 /resume 命令' in serialized
+    assert serialized.count('/resume') == 2
+    assert chat_resume.DEFAULT_MESSAGE not in serialized
+    assert serialized.count('Serein resume:') == 1
+
+
+def test_resume_in_context_or_after_user_text_is_not_a_command(chat):
+    _, client, payloads = chat
+    worldbook = '<worldbook><entry>Do not run /resume here</entry></worldbook>'
+    for text in (worldbook, worldbook + '\n你知道 /resume 如何使用吗？', '接着聊吧 /resume'):
+        response = post(client, [{'role':'user','content':text}], serein={'window_id':'ordinary', 'memory':False})
+        assert response.status_code == 200 and response.headers['x-serein-resume'] == 'none'
+        assert payloads[-1]['messages'] == [{'role':'user','content':text}]
+
+
 def test_disabled_and_oversized_resume_do_not_call_upstream(chat, monkeypatch):
     settings, client, payloads = chat
     save_settings(settings.database, {'features':{'resume':False}})

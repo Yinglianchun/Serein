@@ -286,15 +286,17 @@ class ClientContext:
                 continue
             if role != "user":
                 return ""
-            content = self._coerce_message_text(message.get("content"))
-            # A worldbook can contain many entries. Exclude the whole envelope
-            # from recall while preserving the original message for forwarding.
-            content = WORLDBOOK_RE.sub("\n", content)
-            cleaned = self._strip_external_context_from_user_text(content)
+            cleaned = self._clean_user_query(message.get("content"))
             if cleaned:
                 return cleaned
             continue
         return ""
+
+    def _clean_user_query(self, content: Any) -> str:
+        # Exclude complete client context envelopes without changing the message.
+        return self._strip_external_context_from_user_text(
+            WORLDBOOK_RE.sub("\n", self._coerce_message_text(content))
+        )
 
     def _coerce_message_text(self, content: Any) -> str:
         if isinstance(content, str):
@@ -554,8 +556,7 @@ class ClientContext:
             if role == "system":
                 continue
             if role == "user":
-                content = self._coerce_message_text(message.get("content"))
-                if self._strip_external_context_from_user_text(content):
+                if self._clean_user_query(message.get("content")):
                     return index
                 continue
             return None
