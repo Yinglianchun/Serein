@@ -2,8 +2,10 @@
 import os
 import sys
 from pathlib import Path
-from .config import load_settings
-from .bootstrap import initialize, prepare_sqlite_temp
+
+# AnyIO reloads this file by path as __mp_main__, without a package context.
+from serein.config import load_settings
+from serein.bootstrap import initialize, prepare_sqlite_temp
 
 def main():
     secret=os.environ.get('SEREIN_HTTP_TOKEN_FILE')
@@ -14,7 +16,7 @@ def main():
         if settings.writable:
             prepare_sqlite_temp(settings.database)
         initialize(settings)
-    from .cli import main as cli
+    from serein.cli import main as cli
     cli()
 
 if __name__=='__main__':main()
