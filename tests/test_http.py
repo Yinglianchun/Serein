@@ -1,9 +1,12 @@
 from dataclasses import replace
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
+import time
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -20,6 +23,57 @@ def test_startup_modules_allow_temp_configuration_before_sqlite_loads():
          "import sys; from serein import launch, cli; assert 'sqlite3' not in sys.modules"],
         env={**os.environ, 'PYTHONPATH': str(source)}, check=True,
     )
+
+
+@pytest.mark.parametrize('module', ['serein.launch', 'serein'])
+def test_module_server_inspects_imports_in_worker(tmp_path, module):
+    # AnyIO reloads the server's main file as __mp_main__ in its parser process.
+    source = Path(__file__).resolve().parents[1] / 'src'
+    config = tmp_path / 'config.toml'
+    config.write_text('[storage]\ndatabase="memory.db"\nindex="index.db"\n[runtime]\nwritable=true\n', 'utf-8')
+    env = {k: v for k, v in os.environ.items() if not k.startswith('SEREIN_')}
+    env['PYTHONPATH'] = str(source)
+    command = [sys.executable, '-m', module, '--config', str(config)]
+    if module == 'serein.launch':
+        token_file = tmp_path / 'api-token'
+        token_file.write_text('synthetic-token', 'utf-8')
+        env['SEREIN_HTTP_TOKEN_FILE'] = str(token_file)
+    else:
+        env['SEREIN_HTTP_TOKEN'] = 'synthetic-token'
+        subprocess.run([*command, 'setup'], cwd=tmp_path, env=env, check=True, timeout=30)
+
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    address = f'http://127.0.0.1:{port}'
+    headers = {'Authorization': 'Bearer synthetic-token'}
+    with httpx.Client(base_url=address, headers=headers, trust_env=False, timeout=20) as client:
+        with subprocess.Popen([*command, 'http', '--live', '--host', '127.0.0.1', '--port', str(port)],
+                              cwd=tmp_path, env=env) as server:
+            try:
+                deadline = time.monotonic() + 30
+                while server.poll() is None and time.monotonic() < deadline:
+                    try:
+                        client.get('/live').raise_for_status()
+                        break
+                    except httpx.ConnectError:
+                        time.sleep(.1)
+                else:
+                    pytest.fail(f'{module} did not start')
+
+                path = '/v1/imports/inspect'
+                body = {'filename': 'chat.md', 'content': '**User:** Hello\n**Assistant:** Welcome'}
+                first = client.post(path, json=body).raise_for_status().json()
+                assert first['unstaged'] and first['total'] == 2 and first['format'] == 'text'
+                assert client.post(path, json={'filename': 'bad.json', 'content': '{'}).status_code == 400
+                assert client.post(path, json=body).raise_for_status().json()['id'] == first['id']
+                assert client.get('/v1/imports').raise_for_status().json()['items'] == []
+            finally:
+                server.terminate()
+                try:
+                    server.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    server.kill()
 
 
 def test_linux_service_uses_data_volume_when_standard_temp_dirs_are_unwritable(tmp_path, monkeypatch):
