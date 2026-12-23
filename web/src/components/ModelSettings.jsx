@@ -149,6 +149,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
   const [autoStatus,setAutoStatus]=useState("");
   const [saveErrors,setSaveErrors]=useState({});
   const [dreamDraft,setDreamDraft]=useState({});
+  const [taskLimitDraft,setTaskLimitDraft]=useState({});
   const saveQueue=useRef({tail:Promise.resolve(),version:0});
   const savedModelIds=useRef(new Set());
   const busy=working||savingCount>0;
@@ -229,7 +230,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       return;
     }
     if(input.value===''||!input.validity.valid){
-      setSaveErrors(current=>({...current,[key]:`请输入 ${input.min} 到 ${input.max} 之间的有效数字。`}));
+      setSaveErrors(current=>({...current,[key]:input.max?`请输入 ${input.min} 到 ${input.max} 之间的有效数字。`:"请输入正整数。"}));
       return;
     }
     const submitted=input.value;
@@ -380,11 +381,21 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       <summary><span>其他功能使用的模型<small>叙事卷、心绪、梦境、打标与归档</small></span></summary>
       <div className="model-assignment-groups">{taskGroups.filter(group=>group.key!=="events").map(group=><section className="model-assignment-group" key={group.key} aria-labelledby={`model-group-${group.key}`}>
         <div className="model-assignment-group__heading"><h4 id={`model-group-${group.key}`}>{group.title}</h4><p>{group.help}</p></div>
-        <div className="model-assignments">{group.tasks.filter(key=>!['embedding','reranker'].includes(key)).map(key=>{const link=taskLinks[key];return <div className="settings-field model-assignment" key={key}>
+        <div className="model-assignments">{group.tasks.filter(key=>!['embedding','reranker'].includes(key)).map(key=>{
+          const link=taskLinks[key];
+          const limit=config.anthropic_task_max_tokens?.[key];
+          const showLimit=limit!=null&&availableModels.some(model=>model.id===config.assignments[key]&&model.protocol==='anthropic');
+          return <div className="settings-field model-assignment" key={key}>
           <span><label htmlFor={`task-model-${key}`}>{tasks[key]}</label>{link&&<> · <a className="settings-link model-assignment__link" href={link.href} target="_blank" rel="noreferrer">{link.label}</a></>}</span>
           <select id={`task-model-${key}`} aria-label={tasks[key]} value={config.assignments[key] || ""} onChange={event=>chooseModel(key,event.target.value)}>
             <option value="">未选择</option>{taskModelOptions(availableModels,config.assignments,key).map(model=><option key={model.id} value={model.id}>{model.upstream_name}/{model.label || model.model || "新模型"}</option>)}
-          </select></div>})}</div>
+          </select>
+          {showLimit&&<label className="settings-field"><span>{tasks[key]}输出上限（tokens）</span>
+            <input type="number" min="1" step="1" value={taskLimitDraft[key]??limit}
+              onChange={event=>setTaskLimitDraft(current=>({...current,[key]:event.target.value}))}
+              onBlur={event=>saveNumber('anthropic_task_max_tokens',key,event.target,limit,setTaskLimitDraft)}/>
+          </label>}
+        </div>})}</div>
       </section>)}</div>
       <p className="model-connection-help">“打标”为事件和 Scene 补充主域大标签、提取有原文出处的实体，也为长记忆已有的 cues 绑定 passage。已有主域和正文保持不变；实体别名只留作建议。主域与短描述在地下室的“主域边界”管理。</p>
       <p className="model-connection-help">“Event · Arc 归档”为可选任务：先按 Event 正文中的关键词缩小已有 Arc，再让模型判断是否归入。它不读取聊天原话或叙事卷正文，不创建新 Arc；留空即关闭。</p>

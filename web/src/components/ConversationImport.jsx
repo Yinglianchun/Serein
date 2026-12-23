@@ -223,7 +223,7 @@ export function ConversationImport({active=true}) {
       <button className="settings-icon" aria-label="刷新打标进度" title="刷新打标进度" type="button" disabled={busy} onClick={()=>refresh().catch(error=>setStatus(error.message))}><ArrowClockwise size={18} aria-hidden="true"/></button>
       {tags.failed>0&&<>重试 <button className="import-refresh" type="button" disabled={busy} onClick={()=>retryTagging(1)} aria-label="重试一条失败记录" title="重试一条失败记录">一条</button>
         <button className="import-refresh" type="button" disabled={busy} onClick={()=>retryTagging()} aria-label={`重试全部失败记录（${tags.failed} 条）`}>全部</button></>}</p>}
-    {tags.failed>0&&<p className="import-help">失败不会自动重试，原文与成功结果保留。模型可能已生成并计费，只是返回格式未通过校验；请先核对错误，再重试 1 条，确认成功后再处理其余失败项。</p>}
+    {tags.failed>0&&<p className="import-help">失败不会自动重试，原文与成功结果保留。上游可能已计费。请先核对错误，再重试 1 条，确认成功后再处理其余失败项。</p>}
     <p role="status" ref={statusRef}>{status}</p>
     {tagErrors.map(item=><p className="import-error" key={item.document_id}>{item.document_id}：{item.error}</p>)}
   </div>;
