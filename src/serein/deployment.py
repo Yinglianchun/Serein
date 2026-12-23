@@ -57,6 +57,8 @@ def read_from_store(store):
             'features': features,
             'clock': {**DEFAULT_CLOCK, **saved.get('clock', {})},
             'recall': saved.get('recall', {}),
+            'anthropic_task_max_tokens': {'operit_tagging':4096, 'relations':4096,
+                                          **saved.get('anthropic_task_max_tokens', {})},
             'resume': resume,
             'models': saved.get('models', []), 'upstreams': saved.get('upstreams', []),
             'tagging': saved.get('tagging', {'domains': DEFAULT_DOMAINS}),
@@ -340,6 +342,14 @@ def expanded_identity(names):
 
 def task_model(database, task, *, requested=''):
     return task_model_from_settings(read_settings(database), task, requested=requested)
+
+
+def structured_task_model(state, task):
+    """Opt in only the import tagger and Scene linker, even when a model is shared."""
+    model = task_model_from_settings(state, task)
+    if model and model.get('protocol') == 'anthropic':
+        return {**model, 'anthropic_max_tokens': state['anthropic_task_max_tokens'][task]}
+    return model
 
 
 def task_model_from_settings(state, task, *, requested=''):

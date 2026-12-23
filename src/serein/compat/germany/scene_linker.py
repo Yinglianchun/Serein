@@ -1654,6 +1654,10 @@ class SceneEdgeProposalStore:
         }
 
 
+class _OutputTruncated(Exception):
+    """The provider explicitly stopped at the output limit."""
+
+
 class SceneLinker:
     """Asynchronous, proposal-only linker for canonical authored Scenes."""
 
@@ -2139,6 +2143,9 @@ class SceneLinker:
             try:
                 async with self._model_semaphore:
                     parsed = await self._call_provider(provider, payload)
+            except _OutputTruncated:
+                attempts.append({"model": provider["name"], "status": "output_truncated"})
+                continue
             except Exception as exc:
                 attempts.append(
                     {
@@ -2571,6 +2578,8 @@ class SceneLinker:
             choice = response.choices[0] if response.choices else None
             raw = choice.message.content if choice else ""
             finish_reason = getattr(choice, "finish_reason", None)
+            if provider.get("protocol") == "anthropic" and finish_reason == "length":
+                raise _OutputTruncated
         except (AttributeError, IndexError, TypeError):
             raw = ""
             finish_reason = None

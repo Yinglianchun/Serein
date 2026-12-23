@@ -2,7 +2,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator, model_serializer, ValidationError
 from ..deployment import read_settings, save_settings, TASKS, DEFAULT_FEATURES, DEFAULT_RESUME
-from typing import Literal
+from typing import Annotated, Literal
 from datetime import date
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -281,6 +281,8 @@ class SettingsPatch(BaseModel):
     models: list[ModelEntry] | None = Field(default=None, max_length=50)
     upstreams: list[UpstreamEntry] | None = Field(default=None, max_length=50)
     assignments: dict[str, str] | None = None
+    anthropic_task_max_tokens: dict[Literal['operit_tagging', 'relations'],
+                                    Annotated[int, Field(gt=0, strict=True)]] | None = None
     features: dict[str, bool] | None = None
     resume: ResumePatch | None = None
     tagging: TaggingPatch | None = None

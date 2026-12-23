@@ -98,6 +98,7 @@ async def _update_scene_jobs(settings, linker):
                     if result.get('status') in ('failed', 'unavailable'):
                         attempts = result.get('attempts', [])
                         labels = {'invalid_json_contract': '模型返回格式不符合要求（JSON / edges）',
+                                  'output_truncated': '模型输出被截断，请在「设置 → 配置 → 其他功能使用的模型」调高 Scene 关系输出上限',
                                   'evidence_contract_failed': '关系或原文证据未通过校验',
                                   'call_failed': '模型请求失败', 'unavailable': '未配置可用的关联模型'}
                         reasons = list(dict.fromkeys(labels.get(a.get('status'), a.get('status','未知错误')) for a in attempts))

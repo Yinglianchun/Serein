@@ -8,7 +8,7 @@ import re
 import httpx
 from .imports import initialize_imports
 from .core.store import Store, digest
-from .deployment import identity, task_model, read_settings
+from .deployment import identity, task_model, read_settings, structured_task_model
 from .tagging_entities import VERSION, snapshot, prompt_materials, validate
 from .tagging_cues import CUE_PROMPT, forbidden_names, validate_cues
 
@@ -30,10 +30,15 @@ def needs_operit_cues(doc):
             and not meta.get('scene_cues') and not meta.get('operit_cues_generated'))
 
 
-def tagging_output(response):
+TAGGING_TRUNCATED = '模型输出被截断，请换用输出额度更充足的打标模型'
+ANTHROPIC_TRUNCATED = '模型输出被截断，请在「设置 → 配置 → 其他功能使用的模型」调高打标输出上限'
+
+
+def tagging_output(response, *, anthropic=False):
     try:
         choice=response['choices'][0]
-        if choice.get('finish_reason')=='length':raise ValueError('模型输出被截断，请换用输出额度更充足的打标模型')
+        if choice.get('finish_reason')=='length':
+            raise ValueError(ANTHROPIC_TRUNCATED if anthropic else TAGGING_TRUNCATED)
         content=choice['message']['content']
     except (KeyError,IndexError,TypeError):
         raise ValueError('模型没有返回可用的文本结果') from None
@@ -50,7 +55,7 @@ def tagging_failure(error):
     from .model_runtime import UpstreamError
     allowed=('缺少 cues 数组','cue 长度或格式错误','cue 包含用户或 AI 名字，需要重新提取','cues 过多',
              '实体结果必须是数组','模型没有返回可用的文本结果','模型结果必须是 JSON 对象',
-             '模型输出被截断，请换用输出额度更充足的打标模型')
+             TAGGING_TRUNCATED, ANTHROPIC_TRUNCATED)
     if isinstance(error,UpstreamError):
         return f'上游返回 HTTP {error.response.status_code}，请检查打标模型的地址、密钥、额度与接口支持'
     if isinstance(error,httpx.TimeoutException):return '上游请求超时，请稍后重试或更换打标模型'
@@ -84,10 +89,11 @@ async def tag_one(database,job):
     else:
         try:
             from .model_runtime import complete, non_thinking_options
-            model=task_model(database,'operit_tagging')
+            settings=read_settings(database)
+            model=structured_task_model(settings,'operit_tagging')
             if not model:return
             domains=[{key:item.get(key,'') for key in ('key','label','description')}
-                     for item in read_settings(database)['tagging']['domains']]
+                     for item in settings['tagging']['domains']]
             sent_materials=prompt_materials(materials)
             generate_cues=needs_operit_cues(doc)
             names=identity(database)
@@ -104,7 +110,7 @@ async def tag_one(database,job):
                     'materials':sent_materials},ensure_ascii=False)}],
                 'response_format':{'type':'json_object'},
                 **non_thinking_options(model)})
-            output=tagging_output(response)
+            output=tagging_output(response, anthropic=model.get('protocol')=='anthropic')
             domain=output.get('domain')
             domain_valid=('domain' in output and (domain is None or
                 isinstance(domain,str) and domain in {item['key'] for item in domains}))

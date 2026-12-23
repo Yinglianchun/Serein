@@ -63,7 +63,9 @@ async function withModelSettings(run,initial={}) {
         state.memory_ready=false;state.upstream.memory_enabled=false;
       }
       for(const key of ['upstreams','models'])if(key in body)state[key]=body[key];
-      for(const key of ['assignments','recall','upstream','pipeline','dream'])Object.assign(state[key],body[key]);
+      for(const key of ['assignments','recall','upstream','pipeline','dream','anthropic_task_max_tokens']){
+        if(body[key])Object.assign(state[key],body[key]);
+      }
       state.settings_version++;
     }
     return {ok:true,json:async()=>structuredClone(state)};
@@ -106,6 +108,37 @@ async function withModelSettings(run,initial={}) {
     await rm(directory,{recursive:true,force:true});await stop();
   }
 }
+
+test('only Anthropic tagging and Scene relations expose independent output limits',async()=>{
+  await withModelSettings(async({app,field,type,saves,state})=>{
+    await app.act(async()=>app.setPage('configuration'));
+    const edit=async(label,value)=>{
+      await type(label,value);
+      await app.act(async()=>field(label).dispatchEvent(new window.FocusEvent('focusout',{bubbles:true})));
+    };
+    assert.equal(field('打标输出上限').value,'4096');
+    assert.equal(field('Scene 关系输出上限').value,'4096');
+    assert.equal(document.body.textContent.includes('梦境输出上限'),false);
+    await edit('打标输出上限','5200');
+    await edit('Scene 关系输出上限','2700');
+    assert.deepEqual(saves,[
+      {expected_version:4,anthropic_task_max_tokens:{operit_tagging:5200}},
+      {expected_version:5,anthropic_task_max_tokens:{relations:2700}},
+    ]);
+    assert.deepEqual(state.anthropic_task_max_tokens,{operit_tagging:5200,relations:2700});
+    await app.act(async()=>{
+      const selector=document.getElementById('task-model-relations');
+      selector.value='other';selector.dispatchEvent(new Event('change',{bubbles:true}));
+    });
+    assert.equal(document.body.textContent.includes('Scene 关系输出上限'),false);
+    assert.equal(field('打标输出上限').value,'5200');
+  },{
+    upstreams:[{id:'first',name:'A',base_url:'https://a.invalid/v1',protocol:'anthropic',models:[{id:'native',upstream_model:'native'}]},
+               {id:'second',name:'B',base_url:'https://b.invalid/v1',protocol:'openai',models:[{id:'other',upstream_model:'other'}]}],
+    assignments:{operit_tagging:'native',relations:'native',dreams:'native'},
+    anthropic_task_max_tokens:{operit_tagging:4096,relations:4096}
+  });
+});
 
 test('catalog saves tolerate incompatible pipeline fields and preserve pending configuration edits',async()=>{
   await withModelSettings(async({app,state,saves,field,type,click,clipboard,keyActions,rejectNextSave})=>{
