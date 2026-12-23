@@ -28,6 +28,11 @@ ACCESS_TTL = 60 * 60
 REFRESH_TTL = 30 * 24 * 60 * 60
 CODE_TTL = 5 * 60
 CLIENT_LIMIT = 1024
+AUTH_PAGE_HEADERS = {
+    "Cache-Control": "no-store", "Pragma": "no-cache",
+    "Content-Security-Policy": "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+}
 
 
 def _digest(value: str) -> str:
@@ -413,9 +418,7 @@ def routes(database: Path, gateway_key: str, *, current_gateway_key=None) -> tup
 <form method="post" action="/authorize">{hidden}
 <label>Gateway Key <input name="gateway_key" type="password" required autocomplete="current-password"></label>
 <button type="submit">确认授权</button></form></main></body></html>"""
-        return HTMLResponse(page, headers={"Cache-Control": "no-store", "Pragma": "no-cache",
-            "Content-Security-Policy": "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-            "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"})
+        return HTMLResponse(page, headers=AUTH_PAGE_HEADERS)
 
     @router.post("/authorize")
     async def authorize_submit(request: Request):
@@ -435,7 +438,15 @@ def routes(database: Path, gateway_key: str, *, current_gateway_key=None) -> tup
             location = _append_query(params["redirect_uri"], {"code": code, "state": params["state"]})
         except ValueError as exc:
             return _oauth_error("invalid_request", str(exc))
-        return RedirectResponse(location, status_code=303, headers={"Cache-Control": "no-store"})
+        redirect = RedirectResponse(location, status_code=303, headers={"Cache-Control": "no-store"})
+        # Chromium applies form-action to the entire redirect chain. Finish the
+        # same-origin password POST before navigating to the registered callback.
+        source, target = urlsplit(origin), urlsplit(location)
+        if (request.headers.get("sec-fetch-mode") == "navigate"
+                and (target.scheme, target.netloc.lower()) != (source.scheme, source.netloc.lower())):
+            return HTMLResponse("<!doctype html><meta charset=utf-8><title>授权完成</title>正在返回客户端…",
+                                headers={**AUTH_PAGE_HEADERS, "Refresh": "0; url=" + redirect.headers["location"]})
+        return redirect
 
     @router.post("/token")
     async def token_endpoint(request: Request):

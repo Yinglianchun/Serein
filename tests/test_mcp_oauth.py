@@ -127,6 +127,50 @@ def test_oauth_discovery_pkce_refresh_rotation_and_static_bearer(tmp_path):
         assert client.post('/serein/mcp', headers=headers, json=initialize).status_code == 200
 
 
+def test_browser_authorization_finishes_password_post_before_cross_origin_callback(tmp_path):
+    settings = Settings(tmp_path/'memory.db')
+    with Store(settings.database):
+        pass
+    with TestClient(create_app(settings, token='synthetic-gateway-key'),
+                    base_url='https://memory.example', follow_redirects=False) as client:
+        callback = 'https://client.example:8443/return?existing=a%2Bb'
+        local = 'https://memory.example/return'
+        registration = client.post('/register', json={'redirect_uris':[callback, local]}).json()
+        verifier = 'v' * 43
+        params = {'response_type':'code', 'client_id':registration['client_id'],
+                  'redirect_uri':callback, 'state':'same + & = 状态',
+                  'code_challenge':_challenge(verifier), 'code_challenge_method':'S256',
+                  'resource':'https://memory.example/serein/mcp'}
+        page = client.get('/authorize', params=params)
+        policy = page.headers['content-security-policy']
+        assert "form-action 'self';" in policy and 'client.example' not in policy
+        assert '<form method="post" action="/authorize">' in page.text
+        headers = {'Sec-Fetch-Mode':'navigate'}
+        data = {**params, 'gateway_key':'synthetic-gateway-key'}
+        for patch, expected in [({'gateway_key':'wrong'}, 401), ({'redirect_uri':callback + 'x'}, 400),
+                                ({'code_challenge_method':'plain'}, 400)]:
+            error = client.post('/authorize', headers=headers, data={**data, **patch})
+            assert error.status_code == expected
+            assert 'refresh' not in error.headers and 'location' not in error.headers
+
+        result = client.post('/authorize', headers=headers, data=data)
+        assert result.status_code == 200 and 'location' not in result.headers
+        assert result.headers['content-security-policy'] == policy
+        assert result.headers['referrer-policy'] == 'no-referrer'
+        assert result.headers['cache-control'] == 'no-store'
+        refresh = result.headers['refresh']
+        assert refresh.startswith('0; url=' + callback + '&')
+        query = parse_qs(urlsplit(refresh.removeprefix('0; url=')).query)
+        assert query == {'existing':['a+b'], 'state':[params['state']], 'code':[query['code'][0]]}
+        assert data['gateway_key'] not in refresh + result.text and query['code'][0] not in result.text
+        grant = {'grant_type':'authorization_code', 'client_id':params['client_id'],
+                 'redirect_uri':callback, 'code':query['code'][0], 'code_verifier':verifier}
+        assert client.post('/token', data=grant).status_code == 200
+        assert client.post('/token', data=grant).status_code == 400
+        same_site = client.post('/authorize', headers=headers, data={**data, 'redirect_uri':local})
+        assert same_site.status_code == 303 and same_site.headers['location'].startswith(local + '?')
+
+
 def test_oauth_rejects_open_redirect_bad_key_and_replayed_code(tmp_path):
     settings = Settings(tmp_path/'memory.db')
     with Store(settings.database):
