@@ -325,7 +325,8 @@ test('gateway separates web auth from API auth, saves settings and streams respo
     for(const action of ['continue','pause'])assert.equal((await fetch(base+'/__serein/imports/'+upload+'/'+action,{method:'POST',headers:postHeaders,body:'{}'})).status,200);
     assert.equal((await fetch(base+'/v1/models',{headers:auth})).status,401);
     assert.equal((await fetch(base+'/v1/models',{headers:{Authorization:'Bearer wrong'}})).status,401);
-    for(const [path,method] of [['/api/hook/recall','POST'],['/v1/host/deliveries','GET'],['/v1/host/deliveries','POST']]) {
+    for(const [path,method] of [['/api/hook/recall','POST'],['/api/ingest-raw','POST'],
+      ['/v1/host/deliveries','GET'],['/v1/host/deliveries','POST']]) {
       const body=method==='POST'?'{}':undefined;
       assert.equal((await fetch(base+path,{method,headers:{...auth,'Content-Type':'application/json'},body})).status,401);
       assert.equal((await fetch(base+path,{method,headers:{Authorization:'Bearer wrong','Content-Type':'application/json'},body})).status,401);
@@ -333,6 +334,15 @@ test('gateway separates web auth from API auth, saves settings and streams respo
       assert.equal(response.status,200);
       assert.ok(requests.some(r=>r.path===path&&r.method===method&&r.auth==='Bearer synthetic-api-key'));
     }
+    assert.equal((await fetch(base+'/api/ingest-raw',{method:'POST'})).status,401);
+    const beforeProtected = requests.length;
+    for (const [path,method] of [['/api/ingest-raw','GET'],['/api/ingest-raw','PUT'],['/api/ingest-raw/','POST'],
+      ['/api/search-raw','GET'],['/api/search-raw','POST'],['/__serein/live/diaries/entry','POST'],['/v1/imports','GET']]) {
+      const response=await fetch(base+path,{method,headers:{Authorization:'Bearer synthetic-api-key'}});
+      assert.equal(response.status,401,method+' '+path);
+      assert.match(response.headers.get('www-authenticate'),/^Basic /);
+    }
+    assert.equal(requests.length,beforeProtected);
     for (const path of ['/serein/mcp', '/serein/mcp/', '/mcp', '/mcp/']) {
       assert.equal((await fetch(base+path,{headers:auth})).status,401);
       assert.equal((await fetch(base+path,{headers:{Authorization:'Bearer wrong'}})).status,401);
