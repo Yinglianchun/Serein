@@ -52,7 +52,8 @@ const server = http.createServer((req, res) => {
     res.end('{"detail":"OAuth requires a configured HTTPS public origin"}');return;
   }
   const nativeMessages = messagesPaths.has(path);
-  const chat = bearerPaths.has(path) || mcp || nativeMessages;
+  const ingestRaw = req.method === 'POST' && path === '/api/ingest-raw';
+  const chat = bearerPaths.has(path) || ingestRaw || mcp || nativeMessages;
   if (mcp && req.headers.origin) {
     let originOK = false;
     try { originOK = new URL(req.headers.origin).host === req.headers.host; } catch {}

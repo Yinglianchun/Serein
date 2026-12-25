@@ -2,7 +2,7 @@
 
 已有自己的聊天服务、模型调用和工具循环时，可以只让 Serein 负责**找前情**。一键安装后，宿主用 Gateway Key 访问实例地址；网页登录密码和 MCP 工具都不是这条请求的凭据。先在设置中选好嵌入、重排模型并完成“建立 / 补齐检索索引”。
 
-仓库提供可复用的 [Python 宿主示例](../examples/hook_host.py)。它只用标准库，不替你调用聊天模型，也不会在“查到记忆”时擅自登记注入。
+仓库提供可复用的 [Python 宿主示例](../examples/hook_host.py)。它只用标准库，不替你调用聊天模型，也不会在“查到记忆”时擅自登记注入。要让宿主对话进入 Event 整理，请在完整回复后[追加宿主原话](#追加宿主原话)。
 
 主示例沿用自用宿主的分工：**宿主保存实际交付记录，Serein 只检索**。下面用宿主本地 SQLite 文件演示持久记录；已有数据库时可换成宿主自己的实现。冷却仍取同一窗口最近五次成功交付，不改成整窗永久去重。
 
@@ -72,4 +72,59 @@ Passage 的原文位置覆盖、Embedding 的字符预算、Reranker 的字符�
 
 接入自托管 Embedding / Reranker 时，应核对模型的实际 token 上限及服务端截断行为，连同标题、instruction、查询和特殊 token 一起检查真实输入。这里不提供尚未实现的 tokenizer 配置参数。需要按 token 分段并重排原文命中片段的支持仍待补齐，不能用“字符覆盖完整”作为模型输入完整的证明。Hook 输出另受 `max_chars`（每卡正文）和 `max_context_chars`（总上下文）的字符限制；它们也不控制 Embedding / Reranker 的 token 窗口。
 
-Hook 只返回记忆候选和上下文，**不代替聊天网关调用模型，也不会自动归档宿主对话**。想让这些聊天进入原话档案并参与 Event 整理，还需通过[对话导入](file-imports.md)等独立途径提供用户与助手消息；本示例不代替原话接入。仅连接 MCP 也不会自动完成上述流程。
+## 追加宿主原话
+
+宿主自己调用模型时，Hook 只取前情，登记交付或连接 MCP 都不会自动保存对话。**助手完整回复成功后**，由宿主服务端向同一实例的 `POST /api/ingest-raw` 追加原话。建议按实际顺序一次发送用户原文和助手最终答复，也可以每次只发一条。不要写入注入过前情的 `turn.messages`、系统提示、工具结果、流式片段或失败的回复。
+
+将 `SEREIN_BASE_URL` 设为实例网关根地址（不带 `/v1`），`SEREIN_GATEWAY_KEY` 沿用 Hook 的 Gateway Key。只在服务端保存这个 Key。以下 Bash 示例会实际写入两条测试原话，请在测试实例运行。
+
+```bash
+curl -sS -X POST "${SEREIN_BASE_URL%/}/api/ingest-raw" \
+  -H "Authorization: Bearer ${SEREIN_GATEWAY_KEY}" \
+  -H 'Content-Type: application/json' \
+  --data-binary @- <<'JSON'
+{
+  "source": "bookclub-host",
+  "session_id": "chat-001",
+  "conversation_id": "chat-001",
+  "events": [
+    {
+      "source_event_id": "chat-001:42:user",
+      "role": "user",
+      "text": "读书会改到周六，好吗？",
+      "created_at": "2026-06-01T10:00:00+08:00"
+    },
+    {
+      "source_event_id": "chat-001:42:assistant",
+      "role": "assistant",
+      "text": "好，那就周六见。",
+      "created_at": "2026-06-01T10:00:05+08:00"
+    }
+  ]
+}
+JSON
+```
+
+- `source` 固定为宿主独有的来源名。建议用不超过 80 个字符的英文字母、数字和 `_.:-`，避免清洗、截断后重名。
+- `session_id` 固定为当前窗口 ID，`conversation_id` 记录所属对话 ID。只有一个层级时两者可相同。换窗口要换 `session_id`，重启或重试时沿用原值。
+- `source_event_id` 是单条消息的持久 ID。**同一 `source` 下跨所有会话唯一**，双方各用一个。若序号只在窗口内唯一，可拼入窗口 ID、轮次和角色。`role` 用 `user` 或 `assistant`，`text` 填对应原文，`created_at` 填带时区的 ISO 8601 消息时间。
+
+先检查 HTTP 状态。首次写入示例时，响应中新增、重复、拒绝的条数分别为 `inserted=2`、`duplicate=0`、`rejected=0`。即使 HTTP 200 且 `ok=true`，也要逐条检查 `items[].status`。遇到 `rejected` 时，根据该项的 `reason` 修正后再发。
+
+网络超时可用原 ID 和原内容重试。原样重发示例会得到 `duplicate=2`，返回的 `items[].id` 仍是原来的两条记录。同一来源复用消息 ID，即使换了会话或改了正文也会判重，无法用它覆盖原话。旧版 Docker 网关若对有效 Key 仍返回 `401` 并要求 Basic 登录，请更新网关。
+
+### 原话何时参与 Event 整理
+
+写入 `raw_events` 后，整理按 `source + session_id` 分组，按入库顺序处理，时间戳不会重排消息。用户发起的普通对话要等同组的助手答复才能成为完整候选，`conversation_id` 相同也不能跨组配对。
+
+需要定时整理时，先配置并开启[自动摘要](automatic-events.md)，再写入新对话。Event 按上海时间每天 03:00 的窗口结算，最后 20 分钟内的回复留待后续处理。写入时不会立即生成 Event。要手动处理近期完整对话，可在“设置 → 对话导入 → 原话整理”点“继续”。
+
+从关闭切到开启时，已有的未处理原话会受启用边界保护。“恢复”会解除**全库**的启用边界并请求整理，操作前先核对数量和模型费用。
+
+### 补历史和处理误写的日记
+
+[对话导入](file-imports.md)适合补历史，可用网页或后端 `/v1/imports` 接口，导入的聊天默认仅归档。要让导入的原话参与整理，可在“原话整理”选中文件，点“仅整理此文件”。后端也可用 `POST /v1/imports/{id}/include-in-events` 放行，或 `POST /v1/imports/{id}/summarize` 放行并按文件排队。网关不会为 Bearer 请求开放这些管理接口或网页的 `/__serein/imports`。
+
+用同一格式反复导入含旧消息和新增消息的文件时，保留稳定的会话 ID 和原始消息 ID。旧消息会去重，角色或正文冲突时保留原记录。缺少稳定 ID 时，裁剪或重排可能造成重复。文件导入与宿主追加的来源不同，请划清时间范围，避免两路重复写入同一段聊天。
+
+误写到 `POST /__serein/live/diaries/entry` 的内容只会成为日记。先停止误写，备份实例，按日期、标题、作者和正文逐篇核对，避免按作者批量误删。需要保留的对话先从可靠原文补录并确认入库，再在日记页删除核实过的误写条目。页面删除会保留修订快照。不要直接删除数据库中的日记、来源引用、修订或投影待处理记录。
