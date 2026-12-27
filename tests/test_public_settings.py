@@ -285,6 +285,17 @@ def test_meeting_date_persistence_and_validation(deployment):
     assert saved['meeting_date'] == '' and saved['user_name'] == 'Nori'
 
 
+def test_stacked_context_markers_stop_at_user_text():
+    strip = ClientContext()._strip_leading_auto_context_markers
+    pair = ' \n【 系统提示：设备 】\t<PROXY_SENDER name="phone"/>  '
+    body = '原文【系统提示】<proxy_sender/>  '
+    assert strip(pair * 20_000 + body) == body
+    assert strip(pair * 2) == ''
+    for literal in ('  普通正文', '<proxy_sender>', '【系统提示未结束', '<proxy_sender_extra/>'):
+        assert strip(literal) == literal
+    assert strip(pair + '<proxy_sender>' + body) == '<proxy_sender>' + body
+
+
 def test_query_prefixes_and_operit_context_are_not_user_speech():
     context=ClientContext()
     text='<proxy_sender name="phone"/>【系统提示】书单改了什么？\n<attachment type="message_insert_extra_bundle">【当前天气】晴\n【固定规则】先给结论</attachment>'

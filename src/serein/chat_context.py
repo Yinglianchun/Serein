@@ -38,12 +38,12 @@ WORLDBOOK_RE = re.compile(
 )
 
 LEADING_PROXY_SENDER_RE = re.compile(
-    r"^\s*<proxy_sender\b[^>]*/>\s*",
+    r"\s*<proxy_sender\b[^>]*/>\s*",
     re.IGNORECASE,
 )
 
 LEADING_SYSTEM_PROMPT_RE = re.compile(
-    r"^\s*【\s*系统提示[^】]*】\s*",
+    r"\s*【\s*系统提示[^】]*】\s*",
 )
 
 EXTERNAL_CONTEXT_BLOCK_TITLES = {
@@ -324,13 +324,14 @@ class ClientContext:
         return self._strip_external_context_blocks(cleaned)
 
     def _strip_leading_auto_context_markers(self, text: str) -> str:
-        cleaned = str(text or "")
+        text = str(text or "")
+        # Advance in the original string so each marker costs only its own length.
+        pos = 0
         while True:
-            previous = cleaned
-            cleaned = LEADING_PROXY_SENDER_RE.sub("", cleaned, count=1)
-            cleaned = LEADING_SYSTEM_PROMPT_RE.sub("", cleaned, count=1)
-            if cleaned == previous:
-                return cleaned
+            marker = LEADING_PROXY_SENDER_RE.match(text, pos) or LEADING_SYSTEM_PROMPT_RE.match(text, pos)
+            if marker is None:
+                return text[pos:]
+            pos = marker.end()
 
     def _strip_external_context_blocks(self, text: str, protected_markers: tuple[str, ...] = ()) -> str:
         kept: list[str] = []
