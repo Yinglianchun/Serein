@@ -1,6 +1,6 @@
 """Deployment-neutral recall settings. Published private domain choices are config."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 
 
 @dataclass(frozen=True)
@@ -24,13 +24,21 @@ class RecallPolicy:
     cooldown_mode: str = 'rounds'
     cooldown_rounds: int = 5
     cooldown_hours: int = 24
+    rerank_lookup: bool = False
+    tagged_entities_only: bool = False
+    choice_reranker: dict | None = None
 
     @classmethod
     def from_config(cls, raw):
-        unknown = raw.keys() - {"direct_threshold", "body_candidate_threshold", "cue_candidate_threshold", "direct_pool_limit", "max_cards", "candidate_limit", "domains", "domain_rules", "routing_file", "germany_policy_file", "passages_enabled", "passage_min_chars", "embedding_batch_size", "embedding_concurrency", "embedding_min_interval_ms", "index_catch_up", "cooldown_mode", "cooldown_rounds", "cooldown_hours"}
+        unknown = raw.keys() - {item.name for item in fields(cls)}
         if unknown:
             raise ValueError(f"Unknown recall policy fields: {', '.join(sorted(unknown))}")
         policy = cls(**raw)
+        if type(policy.rerank_lookup) is not bool or type(policy.tagged_entities_only) is not bool:
+            raise ValueError("rerank_lookup and tagged_entities_only must be boolean")
+        if policy.choice_reranker is not None:
+            from ..adapters.choice_reranker import validate
+            validate(policy.choice_reranker)
         if policy.cooldown_mode not in ('rounds', 'hours'):
             raise ValueError('Cooldown mode must be rounds or hours')
         if any(type(value) is not int or not 1 <= value <= 10000

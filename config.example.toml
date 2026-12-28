@@ -10,6 +10,9 @@ max_cards = 2
 candidate_limit = 50
 # Automatic mixed recall candidates before reranking (6–100); independent of candidate_limit.
 direct_pool_limit = 20
+# Optional manual semantic lookup ordering and current-tag-only entity discovery.
+rerank_lookup = false
+tagged_entities_only = false
 passages_enabled = false
 passage_min_chars = 500
 # Optional index throughput; defaults keep serial requests and normal polling.
@@ -18,6 +21,12 @@ embedding_concurrency = 1
 index_catch_up = false
 # Required when semantic recall is configured; generated using prepare-routes.
 # routing_file = "./.runtime/query-routes.json"
+# Optional automatic selection. Read docs/recall.md before enabling.
+# This sends the current query and eligible memory excerpts to the configured endpoint.
+# [recall.choice_reranker]
+# endpoint = "https://provider.example/v1/systemone"
+# model = "your-choice-model"
+# api_key_env = "SEREIN_CHOICE_KEY"
 # [embedding]
 # endpoint = "https://embedding.example/v1/embeddings"
 # api_key_env = "SEREIN_EMBEDDING_KEY"

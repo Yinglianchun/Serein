@@ -1,5 +1,6 @@
 """Exact canonical body slices and their disposable document-space vectors."""
 
+from bisect import bisect_right
 from collections import Counter
 from .index_safety import guarded_index
 import json
@@ -71,14 +72,40 @@ def slices(document, maximum=240, overlap=40, *, min_chars=MIN_OWNER_CHARS):
 
 def full_coverage(document, spans):
     text = document['body_md']
-    for first,last in regions(document):
+    ordered = []
+    for start, end in spans:
+        if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(text):
+            return False
+        ordered.append((start, end))
+    ordered.sort()
+    index = 0
+    for first, last in regions(document):
         position = first
-        for start,end in sorted(spans):
-            if end <= position or start >= last: continue
-            if start > position and text[position:start].strip(): return False
+        while index < len(ordered) and ordered[index][0] < last:
+            start, end = ordered[index]
+            if start < first or end > last or (start > position and text[position:start].strip()):
+                return False
             position = max(position, end)
-        if text[position:last].strip(): return False
-    return True
+            index += 1
+        if text[position:last].strip():
+            return False
+    return index == len(ordered)
+
+
+def _legacy_sources(doc, profile, config):
+    """Fingerprint each supported body variant once, regardless of passage count."""
+    body = doc['body_md']
+    variants = [(body, 0)]
+    if doc['kind'] == 'scene' and body != body.strip():
+        variants.append((body.strip(), len(body) - len(body.lstrip())))
+    sources = {}
+    for content, shift in variants:
+        signature = dict(schema=4, owner_kind=doc['kind'], owner_id=doc['id'],
+                         title=doc['title'].strip() if doc['kind'] == 'event' else '', content=content,
+                         model=profile['model'], document_instruction=profile['document_instruction'],
+                         passage_config=config)
+        sources[digest(content)] = (shift, digest(json.dumps(signature, ensure_ascii=False, sort_keys=True)))
+    return sources
 
 
 def prepare_passages(settings, *, legacy=None, document_ids=None, client=None):
@@ -134,23 +161,22 @@ def prepare_passages(settings, *, legacy=None, document_ids=None, client=None):
                         conn.execute('INSERT OR REPLACE INTO passage_owners VALUES (?,?)',(doc['id'],stamp))
                         counts['owners_not_applicable'] += 1
                         continue
-                    for old in grouped.get(doc['id'], []):
-                        # Old Scene readers trimmed boundary whitespace; retain
-                        # exact input bytes while mapping offsets to canonical prose.
-                        source_body=body
-                        shift=0
-                        if doc['kind']=='scene' and old['content_hash']!=digest(body) and old['content_hash']==digest(body.strip()):
-                            source_body=body.strip()
-                            shift=len(body)-len(body.lstrip())
-                        start,end=old['start_offset']+shift,old['end_offset']+shift
-                        fingerprint = dict(schema=4,owner_kind=doc['kind'],owner_id=doc['id'],
-                            title=doc['title'].strip() if doc['kind']=='event' else '',content=source_body,
-                            model=profile['model'],document_instruction=profile['document_instruction'],passage_config=legacy['passage_config'])
-                        if (old['owner_kind'] != doc['kind'] or old['content_hash'] != digest(source_body)
-                            or old['source_hash'] != digest(json.dumps(fingerprint,ensure_ascii=False,sort_keys=True))
+                    old_rows = grouped.get(doc['id'], [])
+                    if old_rows:
+                        sources = _legacy_sources(doc, profile, legacy['passage_config'])
+                        allowed = regions(doc)
+                    for old in old_rows:
+                        source = sources.get(old['content_hash'])
+                        if source is None:
+                            counts['legacy_rows_rejected'] += 1
+                            continue
+                        shift, source_hash = source
+                        start, end = old['start_offset'] + shift, old['end_offset'] + shift
+                        region = bisect_right(allowed, start, key=lambda span: span[0]) - 1
+                        if (old['owner_kind'] != doc['kind'] or old['source_hash'] != source_hash
                             or old['model'] != profile['model'] or old['dimension'] != dimension
                             or not 0 <= start < end <= len(body) or body[start:end] != old['text']
-                            or not any(a <= start < end <= b for a,b in regions(doc))):
+                            or region < 0 or end > allowed[region][1]):
                             counts['legacy_rows_rejected'] += 1
                             continue
                         try: vector = unit_vector(json.loads(old['embedding']),dimension)

@@ -16,7 +16,8 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import scene
+from . import entities, scene, surface_choice
+from .query import compact
 from .germany.candidates import CandidateGateway
 from .germany.memory_recall.typed_admission_shadow import evaluate_typed_admission_shadow
 from .germany.memory_recall.typed_candidate_shadow import rerank_lane_with_freshness
@@ -58,13 +59,20 @@ def _decode_vector(raw):
     return decoded
 
 
+try:
+    from math import sumprod as _dot
+except ImportError:  # Python 3.11
+    def _dot(left, right):
+        return sum(a * b for a, b in zip(left, right, strict=True))
+
+
 def _cosine(left, right):
     if len(left) != len(right) or not left:
         return None
-    right_norm = math.sqrt(sum(value * value for value in right))
+    right_norm = math.sqrt(_dot(right, right))
     if not right_norm:
         return None
-    return sum(a * b for a, b in zip(left, right)) / right_norm
+    return _dot(left, right) / right_norm
 
 
 class Snapshot:
@@ -162,7 +170,7 @@ class Snapshot:
                     self.suppressed['invalid_whole_vector'] += 1
                     continue
                 if len(stored_vector) == len(vector):
-                    self.whole[row['id']] = round(sum(a*b for a,b in zip(vector,stored_vector)),4)
+                    self.whole[row['id']] = round(_dot(vector, stored_vector),4)
         if use_passages and search.has_passages:
             for row in search.conn.execute('SELECT * FROM passages WHERE embedding IS NOT NULL'):
                 if row['document_id'] not in stamps or row['stamp'] != stamps[row['document_id']]:
@@ -176,7 +184,7 @@ class Snapshot:
                     continue
                 self.passages.setdefault(row['document_id'], []).append({k:row[k] for k in
                     ('ordinal','start_offset','end_offset','text') } | {
-                    'score': round(sum(a*b for a,b in zip(vector,stored_vector)),4)})
+                    'score': round(_dot(vector, stored_vector),4)})
         for rows in self.passages.values():
             rows.sort(key=lambda row:(-row['score'],row['ordinal']))
         self.cue_allowed=set()
@@ -256,17 +264,19 @@ class Snapshot:
         return self.lexical.search(text,top_k=top_k,memory_kinds=memory_kinds,allowed_memory_ids=allowed)
 
 
-def scope_members(reader):
+def scope_members(reader, titles=None):
     """Read active Arc membership in batches without materializing every object."""
     conn=reader.store.conn
     narratives={}
     for row in conn.execute(
-        "SELECT d.id,d.revision,r.metadata_json FROM documents d JOIN revisions r "
+        "SELECT d.id,d.revision,r.title,r.metadata_json FROM documents d JOIN revisions r "
         "ON r.document_id=d.id AND r.number=d.revision "
         "WHERE d.kind='narrative' AND d.lifecycle='active'"):
         meta=json.loads(row['metadata_json'])
         arc_key=str((meta.get('legacy_registry') or meta).get('arc_key') or '')
         if arc_key:
+            if titles is not None:
+                titles[arc_key] = row['title']
             narratives[row['id']]={'arc_key':arc_key,'revision':row['revision']}
     members={row['arc_key']:set() for row in narratives.values()}
     dispositions={}
@@ -443,7 +453,11 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
             del upstream.observed_entity_shadow_index
         upstream.passage_candidate_shadow_enabled=True
         upstream._passage_candidate_shadow_catalog=snapshot.catalog
-        upstream._passage_candidate_shadow_arc_members=scope_members(search.reader)
+        choice = surface_choice.configured(engine, query)
+        custom_scope = bool(choice) or engine.policy.tagged_entities_only
+        titles = {}
+        members = scope_members(search.reader, titles) if custom_scope else scope_members(search.reader)
+        upstream._passage_candidate_shadow_arc_members = members
         upstream.embedding_engine=snapshot
         upstream.passage_shadow_index=snapshot
         upstream.fact_event_semantic_index=snapshot
@@ -453,13 +467,43 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
             upstream.cue_passage_shadow_index=SimpleNamespace(search_by_embedding=lambda *a,**kw:{'matches':[]})
         if recall_ablation=='without_embedding':
             snapshot.whole.clear();snapshot.passages.clear()
-        found=upstream.collect_signals(query.text,embedding['embedding'])
+        implicit = None
+        if custom_scope:
+            tags = entities.current_matches(snapshot, query)
+            scope, implicit = surface_choice.resolve_scope(entity_index, query, members, titles, tags,
+                                                           engine.policy.tagged_entities_only, bool(choice))
+            found = upstream.collect_signals(query.text, embedding['embedding'], entity_scope=scope)
+        else:
+            found = upstream.collect_signals(query.text, embedding['embedding'])
+            tags = [] if found.get('status') == 'not_retrieved' else entities.current_matches(snapshot, query)
+        extra = []
+        project = None
         if found.get('status')=='not_retrieved':
             ranked=[];all_entity_matches=[];rows=[];entry_counts=Counter()
         else:
-            ranked=mixed_candidates(snapshot,found,upstream._passage_candidate_shadow_arc_members,query)
-            all_entity_matches=_entity_matches(entity_index,query.text,
-                {(row['owner_kind'],row['owner_id']) for row in ranked})
+            if implicit is not None:
+                # Split a single freshness ranking. Only a choice request can nominate outside probes.
+                global_rows = mixed_candidates(snapshot, {}, members, query)
+                ranked, extra = surface_choice.partition(global_rows, implicit, snapshot)
+            else:
+                ranked = mixed_candidates(snapshot, found, members, query)
+            if query.user_utterance:
+                # Admission to this list already required a public explicit match.
+                # Restrict explicit-only projects to one scoring slot.
+                restricted = [row for row in ranked if scene.domain_rule(
+                    snapshot.objects[row['owner_id']]['document'], engine.policy) == ('project', 'explicit_only')]
+                if restricted:
+                    # A complete title wins over a shorter title embedded in it.
+                    topic = compact(query.search_text)
+                    exact = next((r for r in restricted if compact(r['title']) == topic), None)
+                    project = {**(exact or restricted[0]), 'entry_reasons': ['explicit_project']}
+                    ids = {r['owner_id'] for r in restricted}
+                    ranked = [r for r in ranked if r['owner_id'] not in ids]
+            owners = {(row['owner_kind'], row['owner_id']) for row in ranked}
+            all_entity_matches = [m for m in tags if (m['owner_kind'], m['owner_id']) in owners]
+            if not engine.policy.tagged_entities_only:
+                untagged = {k for k in owners if not entities.has_annotations(snapshot.objects[k[1]]['document'])}
+                all_entity_matches.extend(_entity_matches(entity_index, query.text, untagged))
             rows,entry_counts=select_candidate_pool(snapshot,found,ranked,all_entity_matches,query,
                 limit=engine.policy.direct_pool_limit,
                 body_threshold=engine.policy.body_candidate_threshold,
@@ -488,6 +532,10 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
         result['surface_reranker_gate']={**surface,'entity_scope':scope}
         if surface.get('applied') or found.get('status')=='not_retrieved':
             return {**result,'status':'skipped','reason':found.get('reason') or surface['reason']}
+        if project:
+            rows = [*rows[:engine.policy.direct_pool_limit - 1], project]
+            result['candidate_retrieval'].update(candidate_count=len(rows), actual_candidate_count=len(rows))
+            result['candidate_policy']['final_order'] = 'ordinary_first_project_if_empty'
         if association_enabled:
             rows=add_related_candidate(snapshot,ranked,rows,query,engine.policy)
             if len(rows)>result['candidate_retrieval']['actual_candidate_count']:
@@ -501,32 +549,48 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
         rerank_query=resolve_person_references(query.text,upstream.identity) if query.user_utterance else query.text
         admission=evaluate_typed_admission_shadow(query.text,admission_scope,rows,direct_threshold=engine.policy.direct_threshold)
         scores={}
-        if admission['mode']=='direct_evidence_rerank' and rows and engine.reranker:
+        choices = None
+        if admission['mode']=='direct_evidence_rerank' and (rows or extra) and engine.reranker:
             remaining=deadline_at-time.monotonic() if deadline_at is not None else None
             if remaining is not None and remaining < 1.8:
                 return {**result,'status':'skipped','reason':'hook_deadline_before_reranker','admission':admission}
-            from .passages import regions
-            documents=[{'ref':upstream._typed_owner_ref(row),'title':snapshot.objects[row['owner_id']]['document']['title'], 'body':'',
-                        'source_body':snapshot.objects[row['owner_id']]['document']['body_md'],
-                        'source_regions':regions(snapshot.objects[row['owner_id']]['document']),
-                        'body_char_limit':body_char_limit,
-                        'source_passages':snapshot.passages.get(row['owner_id'], []),
-                        'rerank_text':memory_document(snapshot.objects[row['owner_id']]['document'],
-                            snapshot.passages.get(row['owner_id'], []))} for row in rows]
-            from ..adapters.reranker import RerankerClient, RerankerProviderError
-            try:
-                if remaining is not None and isinstance(engine.reranker,RerankerClient):
-                    import httpx
-                    with httpx.Client(timeout=max(.05,remaining)) as transport:
-                        scores=engine.reranker(rerank_query,documents,client=transport)
-                else:
-                    scores=engine.reranker(rerank_query,documents)
-            except RerankerProviderError as exc:
-                result['reranker_error']=exc.code
-            except ValueError:
-                result['reranker_error']='provider_score_unavailable'
-            admission=evaluate_typed_admission_shadow(query.text,admission_scope,rows,rerank_scores=scores,
-                                                       direct_threshold=engine.policy.direct_threshold)
+            if choice:
+                attempted = surface_choice.select(choice, rerank_query, rows, extra, snapshot,
+                                                  engine.policy, remaining, result)
+                if attempted is not None:
+                    rows, scores, choices = attempted
+            if choices is None and rows:
+                if deadline_at is not None:
+                    remaining = deadline_at - time.monotonic()
+                    if remaining <= 0:
+                        return {**result, 'status':'skipped', 'reason':'hook_deadline_before_reranker'}
+                from .passages import regions
+                documents=[{'ref':upstream._typed_owner_ref(row),'title':snapshot.objects[row['owner_id']]['document']['title'], 'body':'',
+                            'source_body':snapshot.objects[row['owner_id']]['document']['body_md'],
+                            'source_regions':regions(snapshot.objects[row['owner_id']]['document']),
+                            'body_char_limit':body_char_limit,
+                            'source_passages':snapshot.passages.get(row['owner_id'], []),
+                            'rerank_text':memory_document(snapshot.objects[row['owner_id']]['document'],
+                                snapshot.passages.get(row['owner_id'], []))} for row in rows]
+                from ..adapters.reranker import RerankerClient, RerankerProviderError
+                try:
+                    if remaining is not None and isinstance(engine.reranker,RerankerClient):
+                        import httpx
+                        with httpx.Client(timeout=max(.05,remaining)) as transport:
+                            scores=engine.reranker(rerank_query,documents,client=transport)
+                    else:
+                        scores=engine.reranker(rerank_query,documents)
+                except RerankerProviderError as exc:
+                    result['reranker_error']=exc.code
+                except ValueError:
+                    result['reranker_error']='provider_score_unavailable'
+            threshold = engine.policy.direct_threshold
+            if choices is not None:
+                threshold = max(threshold, surface_choice.USE_MIN)
+            admission = evaluate_typed_admission_shadow(query.text, admission_scope, rows, rerank_scores=scores,
+                                                        direct_threshold=threshold)
+            if choices is not None:
+                surface_choice.apply(admission, choices, scores, extra)
         result['admission']={**admission,'rerank_query':rerank_query}
         result['candidates']=admission['candidates']
         result['candidate_scores']=[{'ref':upstream._typed_owner_ref(row),'title':row['title'],
@@ -546,8 +610,14 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
                             key=lambda r:(r['memory_date'],upstream._typed_owner_ref(r)))[-maximum:]
         else:
             eligible=[r for r in rows if upstream._typed_owner_ref(r) in admitted]
-            if admission['mode']=='direct_evidence_rerank':
+            if choices is not None:
+                eligible.sort(key=lambda r: admission['selected_refs'].index(upstream._typed_owner_ref(r)))
+            elif admission['mode']=='direct_evidence_rerank':
                 eligible.sort(key=lambda r:-scores[upstream._typed_owner_ref(r)])
+            if project and choices is None:
+                # Apply priority before cooldown. A suppressed winner still answered the query.
+                ordinary = [row for row in eligible if row['owner_id'] != project['owner_id']]
+                eligible = ordinary or eligible[:1]
             selected=eligible[:maximum]
         result['pre_cooldown_selected_refs']=[upstream._typed_owner_ref(row) for row in selected]
         suppressed=Counter();hits=[]
@@ -570,6 +640,7 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
         result['suppressed']=dict(suppressed)
         result['related_candidates']=scene.related_candidates(search.reader,[h['id'] for h in hits],query,engine.policy)
         result.update(render(hits,reader=search.reader,body_char_limit=body_char_limit,
-                    scope_arc_key=(scope.get('scope_anchor') or {}).get('arc_key',''),delivered_menu_keys=delivered_menu_keys,
+                    scope_arc_key='' if len(scope.get('arc_keys', [])) > 1 else (scope.get('scope_anchor') or {}).get('arc_key',''),
+                    delivered_menu_keys=delivered_menu_keys,
                     related_candidates=result['related_candidates']))
         return {**result,'status':'matched' if hits else 'no_match'}

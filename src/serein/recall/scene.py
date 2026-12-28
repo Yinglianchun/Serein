@@ -32,9 +32,13 @@ def evidence_lines(document):
         offset += len(raw)
 
 
-def domain_rejection(document, query, policy):
+def domain_rule(document, policy):
     domain = canonical_domain(document["metadata"]).casefold()
-    rule = policy.domain_rules.get(document['kind'], {}).get(domain, policy.domains.get(domain, "normal"))
+    return domain, policy.domain_rules.get(document['kind'], {}).get(domain, policy.domains.get(domain, "normal"))
+
+
+def domain_rejection(document, query, policy):
+    _, rule = domain_rule(document, policy)
     if rule == "excluded":
         return "domain_excluded"
     if rule == 'explicit_only':
