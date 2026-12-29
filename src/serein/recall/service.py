@@ -2,12 +2,28 @@
 
 from collections import Counter
 from dataclasses import replace
+import re
 
 from ..core.reader import Reader
-from .index import Search
+from .index import Search, tokens
 from .policy import RecallPolicy
 from .query import Query
 from . import admission, arc, event, scene
+
+
+def _manual_chinese_phrase(query):
+    if query.topic is not None or query.search_text != query.text.strip():
+        return None
+    terms = tokens(query.search_text)
+    if len(terms) < 4 or not all(re.fullmatch(r"[\u3400-\u9fff]{2}", t) for t in terms):
+        return None
+    from .germany.memory_relevance import recall_topic_query
+    phrase = recall_topic_query(query.search_text)
+    if phrase == query.search_text or phrase not in query.search_text:
+        return None
+    if not re.fullmatch(r"[\u3400-\u9fff]{4,}", phrase) or 2 * len(tokens(phrase)) < len(terms):
+        return None
+    return phrase
 
 
 class Recall:
@@ -98,13 +114,28 @@ class Recall:
                        delivered_menu_keys=delivered_menu_keys, recall_ablation=recall_ablation,deadline_at=deadline_at)
         pools, candidates = {}, []
         with Search(self.settings.database, self.settings.index) as search:
-            for kind in ("event", "scene"):
-                pool = search.search(text if method == "semantic" else query.search_text, kind=kind, mode=visibility_mode,
-                                     limit=self.policy.candidate_limit, with_evidence=False,
-                                     use_passages=self.policy.passages_enabled and use_passages is not False,
-                                     **({} if recall_ablation=='without_embedding' else options))
-                pools[kind] = {**pool, "items": []}
-                candidates.extend({**hit, "method": pool["method"]} for hit in pool["items"])
+            def collect(**search_options):
+                seen = {hit['id'] for hit in candidates}
+                for kind in ("event", "scene"):
+                    pool = search.search(text if method == "semantic" else query.search_text, kind=kind, mode=visibility_mode,
+                                         limit=self.policy.candidate_limit, with_evidence=False,
+                                         use_passages=self.policy.passages_enabled and use_passages is not False,
+                                         **search_options)
+                    if kind not in pools or pool["items"]:
+                        pools[kind] = {**pool, "items": []}
+                    candidates.extend({**hit, "method": pool["method"]} for hit in pool["items"]
+                                      if hit["id"] not in seen)
+
+            collect(**({} if recall_ablation == 'without_embedding' else options))
+            # Only an eligible full match should prevent a manual phrase lookup.
+            if surface_only and not any(
+                not scene.domain_rejection(hit["object"]["document"], query, self.policy)
+                and admission.decide(hit, query, self.policy)[0] == "lookup"
+                for hit in candidates
+            ):
+                phrase = _manual_chinese_phrase(query)
+                if phrase:
+                    collect(required_phrase=phrase)
             if recall_ablation!='without_cues':
                 known = {hit["id"] for hit in candidates}
                 scene_count = sum(hit["kind"] == "scene" for hit in candidates)

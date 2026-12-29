@@ -8,6 +8,8 @@
 
 `recall_memory(query=...)` 默认先走上述正常召回；只有正常空结果，或明确的 `published_skip_route` 路由跳过，才额外尝试一次 lexical lookup。结果会标明 `Manual fallback`、原始状态和路由原因；关键词命中不等于自动相关性准入，也不记为注入。兜底仍为空时如实返回空结果，不继续重试。
 
+手动兜底先要求全部检索词命中。如果 Event 和 Scene 都没有符合条件的完整匹配，纯中文问句可以再按主题短语查找。例如，“圣诞愿望是什么”会提取“圣诞愿望”，标题或正文须连续包含这个短语。主题须来自原问句，至少四个汉字，且覆盖问句中至少一半的不同二元组。同类候选中覆盖数量多的优先，同分时沿用原有排序。指定 `topic` 或使用引号指定标题时仍要求全部命中。
+
 - `mode` 省略或 `null` 表示默认流程；`fallback=false` 关闭兜底
 - 显式 `mode="surface"` / `"lookup"`、显式 `method="semantic"` / `"lexical"`、非 `direct` intent 都只执行所选流程，不自动换模式
 - `min_cosine` 仍用于主查询；lexical 兜底不使用向量阈值。`topic`、`limit`、`exclude_ids`、证据选项等保持传递

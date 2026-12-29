@@ -207,7 +207,8 @@ class Search:
         self.reader.store.close()
 
     def search(self, query, *, kind=None, mode="surface", limit=10, with_evidence=False,
-               query_embedding=None, min_cosine=None, use_passages=False, candidate_ids=None):
+               query_embedding=None, min_cosine=None, use_passages=False, candidate_ids=None,
+               required_phrase=None):
         """Return current eligible objects, not proof of successful injection.
 
         Surface mode permits only current surfaceable Event/Scene. Explicit lookup
@@ -258,7 +259,8 @@ class Search:
             candidates=[row for row in merged.values() if row['score']>=min_cosine]
             candidates.sort(key=lambda row: (-row["score"], row["id"]))
         else:
-            expression = " AND ".join('"' + term.replace('"', '""') + '"' for term in query_terms)
+            match_terms = tokens(required_phrase) if required_phrase else query_terms
+            expression = " AND ".join('"' + term.replace('"', '""') + '"' for term in match_terms)
             candidates = self.conn.execute(
                 "SELECT d.*, -bm25(terms,0,3,1) AS score FROM terms JOIN documents d ON d.id=terms.id "
                 "WHERE terms MATCH ? ORDER BY bm25(terms,0,3,1),d.id", (expression,)).fetchall()
@@ -282,6 +284,12 @@ class Search:
                 if content_stamp(current["document"]) != row["stamp"]:
                     suppressed["stale_content_rebuild_required"] += 1
                     continue
+                if required_phrase:
+                    # Repeated bigrams are indexed only once. Check adjacency on
+                    # the original text, where later occurrences still exist.
+                    doc = current["document"]
+                    if required_phrase not in (doc["title"] or "") and required_phrase not in doc["body_md"]:
+                        continue
                 if len(result["items"]) < limit:
                     if with_evidence:
                         current = self.reader.read(row["id"], kind=row["kind"], with_evidence=True)
@@ -292,6 +300,14 @@ class Search:
                     result["items"].append(hit)
         finally:
             canonical.rollback()
+        if required_phrase:
+            wanted = set(query_terms)
+
+            def coverage(hit):
+                doc = hit["object"]["document"]
+                return len(wanted.intersection(tokens((doc["title"] or "") + " " + doc["body_md"])))
+
+            result["items"].sort(key=coverage, reverse=True)
         result["suppressed"] = dict(suppressed)
         result["status"] = "matched" if result["items"] else "no_match"
         return result
