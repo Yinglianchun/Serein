@@ -1247,6 +1247,46 @@ def test_continue_behind_file_summaries_runs_once_after_both_files(settings,summ
         assert store.conn.execute('SELECT released FROM pipeline_import_boundaries WHERE upload_id=?',(archived,)).fetchone()[0]==0
 
 
+@pytest.mark.parametrize("history, continuation, new_topic", [
+    (True, True, False), (False, True, False), (True, False, False), (True, True, True),
+])
+def test_file_summary_continues_only_within_upload(settings, summaries, history, continuation, new_topic):
+    from serein.extensions.import_summary import advance_file
+    from serein.imports import release_imported_originals
+    from test_public_features import output_for
+    _, upload, _, _ = summaries
+    if continuation:
+        save_settings(settings.database, {"pipeline": {"event_history_enabled": history,
+                                                       "file_continuation_enabled": True}})
+    continued = history and continuation and not new_topic
+    other = upload("foreign", "shared")
+    release_imported_originals(settings.database, other)
+    seen = []
+    async def runner(role, request):
+        seen.append((role, request))
+        if new_topic and role == "track_router" and request["active_tracks"]:
+            # The Router can still choose a new activity on the same day.
+            return output_for(role, {**request, "active_tracks": []})
+        return output_for(role, request)
+    assert asyncio.run(advance_file(settings.database, other, runner=runner))["events"] == 1
+    seen.clear()
+    # A single file crosses a frame boundary after twenty exchanges.
+    chosen = upload("chosen", "shared", count=42)
+    release_imported_originals(settings.database, chosen)
+    for _ in range(2):
+        result = asyncio.run(advance_file(settings.database, chosen, runner=runner))
+        assert result.get("events") == 1, result
+    assert "foreign" not in json.dumps(seen)
+    tracks = [r["active_tracks"] for role, r in seen if role == "track_router"]
+    assert list(map(len, tracks)) == [0, int(history and continuation)]
+    bases = [r["component"]["base_event_candidates"] for role, r in seen if role == "event_curator"]
+    assert list(map(len, bases)) == [0, int(continued)]
+    with Store(settings.database, read_only=True) as store:
+        counts = store.conn.execute("SELECT count(*) FROM fact_events e JOIN fact_event_sources s "
+                                    "ON e.item_id=s.item_id WHERE e.status='active' GROUP BY e.item_id").fetchall()
+    assert sorted(row[0] for row in counts) == ([2, 42] if continued else [2, 2, 40])
+
+
 def test_file_button_keeps_previous_event_and_history_out_of_model(settings,summaries,monkeypatch):
     from serein.extensions import pipeline as p
     from serein.imports import release_imported_originals
@@ -1277,18 +1317,26 @@ def test_file_button_keeps_previous_event_and_history_out_of_model(settings,summ
         assert store.conn.execute("SELECT count(*) FROM fact_events WHERE status='active'").fetchone()[0]==2
 
 
-def test_file_agent_submission_can_continue_without_switching_files(settings,summaries):
-    from test_public_features import output_for
+@pytest.mark.parametrize("continue_file", [False, True])
+def test_file_agent_submission_can_continue_without_switching_files(settings,summaries,continue_file):
+    from serein.extensions.import_summary import advance_file
+    from test_public_features import output_for, synthetic_runner
     from serein.imports import release_imported_originals
     client,upload,click,run=summaries
     save_settings(settings.database,{'features':{'pipeline_agent':True}})
     release_imported_originals(settings.database,upload('other'))
-    chosen=upload('chosen')
+    chosen=upload('chosen', count=42 if continue_file else 2)
+    if continue_file:
+        save_settings(settings.database,{'pipeline':{'file_continuation_enabled':True}})
+        release_imported_originals(settings.database,chosen)
+        assert asyncio.run(advance_file(settings.database,chosen,runner=synthetic_runner))['events']==1
     click(chosen)
     for role in ('track_router','event_curator','event_writer'):
         run()
         task=client.get('/v1/pipeline/status').json()['result']
         assert task['role']==role and task['upload_id']==chosen
+        if role=='event_curator':
+            assert bool(task['request']['component']['base_event_candidates']) is continue_file
         client.post('/v1/extensions/pipeline_submit',json={'job_id':task['job_id'],
                     'output':output_for(role,task['request'])}).raise_for_status()
         click(task['upload_id'])

@@ -526,6 +526,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       <p className="model-connection-help">回看开启时，切分先读旧 Event 正文，需要时再补读原话。</p>
       <label className="settings-toggle"><span><strong>回看旧 Event</strong><small>默认开启。关闭后不加载旧 Event 及其来源候选，新原话只生成新 Event，不续写或合并旧 Event。归线仍可回看 Track，普通聊天的记忆召回不变；保存后用于新批次。</small></span><input type="checkbox" role="switch" checked={config.pipeline.event_history_enabled??true} onChange={event=>pipelineOption('event_history_enabled',event.target.checked)}/></label>
       {[
+        ['file_continuation_enabled','同一文件跨批续写','“仅整理此文件”时，允许接着上一批的同一件事写。只看本文件的同一会话，需开启“回看旧 Event”。'],
         ['joint_review_enabled','跨线联合审阅','有明确桥接时，让 Curator 一次核对相连的少量 Track；合并 Event 仍须逐字证据。'],
         ['material_review_enabled','逐条材料取舍','让 Curator 标明每条 owned 原话的写作用途，再传给 Writer；来源绑定仍完整保留。'],
         ['round_gate_enabled','普通交流轮次门槛','至少两轮完整交流才进入 Writer；未结束的短段等待后续原话，明确结束的短段跳过。'],

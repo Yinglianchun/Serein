@@ -259,7 +259,7 @@ def _strip_task_media(value,key=''):
 
 def compact_batch_snapshot(data):
     """Keep the exact Router proof while dropping completed downstream material."""
-    keys=('contract','runtime_revision','scope','source','day','routing_messages','routing_result',
+    keys=('contract','runtime_revision','scope','source','day','summary_upload_id','routing_messages','routing_result',
           'tracks','recent','next_track_ordinal','input_policy',
           'last_routing_repair','rebuild_of','recovery_downgrade','pending_previous_batch_id')
     compact={key:data[key] for key in keys if key in data}

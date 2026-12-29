@@ -27,6 +27,14 @@ def test_legacy_reduce_input_field_does_not_reject_other_settings(settings, lega
     assert client.get('/v1/settings').json()['pipeline']['timeout_seconds'] == 900
 
 
+def test_file_continuation_is_opt_in(settings):
+    client = client_for(settings)
+    assert client.get('/v1/settings').json()['pipeline']['file_continuation_enabled'] is False
+    changed = client.patch('/v1/settings', json={'pipeline': {'file_continuation_enabled': True}})
+    assert changed.status_code == 200
+    assert client.get('/v1/settings').json()['pipeline']['file_continuation_enabled'] is True
+
+
 def test_event_history_defaults_on_and_roundtrips_without_changing_chat_memory(settings):
     client = client_for(settings)
     before = client.get('/v1/settings').json()

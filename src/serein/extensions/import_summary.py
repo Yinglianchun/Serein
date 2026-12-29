@@ -1,6 +1,6 @@
 """Select a file-local frame without touching the global repair/continuation queue."""
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from ..core.store import Store, digest, encode
 from . import pipeline as p
@@ -17,6 +17,31 @@ def _fresh_ordinal(conn,scope):
         UNION SELECT j.value FROM pipeline_routes r,json_each(r.route_json,'$.context_track_ids') j
             WHERE j.value GLOB ?""",(prefix,)*4)
     return p.track_state.next_ordinal(scope,({'track_id':row[0]} for row in ids))
+
+
+def _previous_file_tracks(store, upload_id, scope, first, policy):
+    """Only the adjacent, completed frame from this file may supply Track prose."""
+    if not policy.get('file_continuation_enabled') or not policy.get('event_history_enabled', True):
+        return []
+    row = store.conn.execute("""
+        SELECT b.input_json, r.id, r.created_at FROM raw_events r
+        JOIN pipeline_route_provenance p ON p.raw_id=r.id
+        JOIN pipeline_batches b ON b.id=p.batch_id
+        WHERE r.id=(SELECT max(id) FROM raw_events WHERE source=? AND session_id=? AND id<?)
+          AND b.scope=? AND b.status='done' AND json_extract(r.metadata_json,'$.import_upload_id')=?
+    """, (first['source'], first['original_session_id'], first['id'], scope, upload_id)).fetchone()
+    if not row:
+        return []
+    previous = json.loads(row['input_json'])
+    if previous.get('summary_upload_id') != upload_id:
+        return []
+    gap = datetime.fromisoformat(first['created_at']) - datetime.fromisoformat(row['created_at'])
+    if not timedelta(0) <= gap <= timedelta(days=policy.get('track_lookback_days', 3)):
+        return []
+    from .pipeline_recovery import history_reset_cutoff
+    if row['id'] < history_reset_cutoff(store, scope, first['id']):
+        return []
+    return previous.get('routing_result', {}).get('tracks', [])
 
 
 def _select(store,upload_id,policy):
@@ -58,19 +83,23 @@ def _select(store,upload_id,policy):
                     break
                 yield from unit
         messages=next(p.frames_with_lookahead(ready(),policy['max_input_chars']),([],None))[0]
+        data=json.loads(held['input_json']) if held else None
+        saved_policy=data['input_policy'] if held and data.get('summary_upload_id')==upload_id else policy
+        tracks=_previous_file_tracks(store,upload_id,scope,messages[0],saved_policy) if messages else []
         if held:
-            data=json.loads(held['input_json'])
             # Only resume an unchanged file-local pending plan (e.g. Agent
             # handoff). Global plans can have foreign prompts even when every
             # primary message belongs to this upload.
             if (held['status']=='pending' and data.get('summary_upload_id')==upload_id
                     and not any(data.get(k) for k in ('rebatch_of','rebuild_of','resume_pending_id','isolation_parent'))
                     and messages and messages==data['routing_messages']==data['messages']
-                    and not data['recent'] and not data['tracks'] and not data['parked']
+                    and not data['recent'] and data['tracks']==tracks and not data['parked']
                     # Router persists new cards before handing off to Curator.
                     and data.get('routing_result',data)['next_track_ordinal']==_fresh_ordinal(conn,scope)
-                    and not any(c.get('base_event_candidates') or c.get('pending_materials')
-                                or any(m not in messages for m in c['context_messages'])
+                    and not any(c.get('pending_materials')
+                                or (not tracks and c.get('base_event_candidates'))
+                                or any(m not in messages and (not tracks or m['metadata'].get('import_upload_id')!=upload_id)
+                                       for m in c['context_messages'])
                                 for c in data.get('components',[]))):
                 return dict(held),None
             note='同一会话有冻结批次，无法仅整理此文件。请先在原话整理中检查该批次。'
@@ -89,8 +118,8 @@ def _select(store,upload_id,policy):
             note='此文件有今天已暂缓的材料，本次不会重复请求。'
             continue
         data={'summary_upload_id':upload_id,'contract':p.CONTRACT,'runtime_revision':p.runtime_revision(),
-              'input_policy':{**policy,'event_history_enabled':False},'scope':scope,'source':source,
-              'messages':messages,'routing_messages':messages,'parked':[],'tracks':[],'recent':[],
+              'input_policy':{**policy,'event_history_enabled':bool(tracks)},'scope':scope,'source':source,
+              'messages':messages,'routing_messages':messages,'parked':[],'tracks':tracks,'recent':[],
               'next_track_ordinal':_fresh_ordinal(conn,scope),'ignore_route_cache':True,
               'day':now.date().isoformat(),'settlement_watermark':now.isoformat()}
         key='pipeline:'+digest(encode(data))

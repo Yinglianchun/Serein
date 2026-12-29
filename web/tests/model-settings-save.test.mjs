@@ -50,7 +50,7 @@ async function withModelSettings(run,initial={}) {
       const body=JSON.parse(options.body);saves.push(body);
       assert.equal(body.expected_version,state.settings_version);
       // Reproduce an older server that returns fields it cannot accept in PATCH.
-      for(const key of Object.keys(body.pipeline||{}))assert(['execution_mode','max_prompt_chars','timeout_seconds','event_history_enabled'].includes(key));
+      for(const key of Object.keys(body.pipeline||{}))assert(['execution_mode','max_prompt_chars','timeout_seconds','event_history_enabled','file_continuation_enabled'].includes(key));
       if(rejectNext){rejectNext=false;return {ok:false,status:409,json:async()=>({detail:'synthetic save conflict'})};}
       const next={...state,...body,assignments:{...state.assignments,...body.assignments},pipeline:{...state.pipeline,...body.pipeline}};
       const known=new Set([...next.models,...next.upstreams.flatMap(item=>item.models)].map(item=>item.id));
@@ -196,6 +196,10 @@ test('catalog saves tolerate incompatible pipeline fields and preserve pending c
     await app.act(async()=>{field('回看旧 Event').click();});
     await click('保存自动摘要设置');
     assert.deepEqual(saves.at(-1).pipeline,{event_history_enabled:true});
+    assert.equal(field('同一文件跨批续写').checked,false);
+    await app.act(async()=>{field('同一文件跨批续写').click();});
+    await click('保存自动摘要设置');
+    assert.deepEqual(saves.at(-1).pipeline,{file_continuation_enabled:true});
   });
 });
 

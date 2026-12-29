@@ -709,6 +709,11 @@ def components(database,data,routed,*,include_materials=True):
         component_edges=[edge for edge in edges if int(edge['unit_root_message_id']) in roots]
         overflow=[]
         bases=candidates(database,[track_id],overflow_out=overflow) if include_materials and policy.get('event_history_enabled',True) else []
+        upload_id=data.get('summary_upload_id')
+        if upload_id:
+            bases=[base for base in bases if base['originals'] and all(
+                m['metadata'].get('import_upload_id')==upload_id and m['session_id']==stable[0]['session_id']
+                and m['id']<data['messages'][0]['id'] for m in base['originals'])]
         context={a['source_message_id']:by_id[a['source_message_id']] for a in direct}
         for base in bases:
             context.update({m['id']:m for m in base['originals']})
@@ -716,6 +721,7 @@ def components(database,data,routed,*,include_materials=True):
         # their canonical refs/IDs and Event fields needed by Curator/settlement.
         bases=[{key:value for key,value in base.items() if key!='originals'} for base in bases]
         result.append({
+            **({'summary_upload_id':upload_id} if upload_id else {}),
             'component_id':track_id,
             'track_ids':[track_id],
             'track_cards':[card],
@@ -1705,6 +1711,8 @@ def extend_track_context(database,component,context_request,*,curator=False):
         reserved={int(source_id) for (source_id,) in store.conn.execute(
             "SELECT DISTINCT ps.value FROM pipeline_pending_materials pm, json_each(pm.source_ids_json) ps "
             "WHERE pm.status IN ('open','running')")} if curator else set()
+    if component.get('summary_upload_id'):
+        rows=[row for row in rows if json.loads(row['metadata_json']).get('import_upload_id')==component['summary_upload_id']]
     existing={m['id']:m for m in component['context_messages']}
     projected=[task_message(r) for r in reversed(rows)]
     prior=[item for item in projected if item['session_id'] in component['context_session_ids']]

@@ -244,6 +244,7 @@ class PipelinePatch(BaseModel):
     # True, matching the public edition's standard reduced-input behavior.
     curator_summary_first: bool | None = Field(default=None,strict=True)
     event_history_enabled: bool | None = Field(default=None,strict=True)
+    file_continuation_enabled: bool | None = Field(default=None,strict=True)
 
 
 class RecallPatch(BaseModel):

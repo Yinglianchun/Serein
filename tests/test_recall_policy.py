@@ -53,6 +53,31 @@ def test_named_title_and_actual_delivery_exclusions(setup):
     assert not engine.run(title, mode="lookup", exclude_ids=["event:event_a"])["selected_refs"]
 
 
+@pytest.mark.parametrize("binding", ["same", "disjoint", "partial", "missing"])
+def test_surface_repeated_event_keeps_distinct_experiences(tmp_path, binding):
+    same_sources = binding == "same"
+    database, index = tmp_path / "memory.db", tmp_path / "index.db"
+    title = "桥边看灯会"
+    with Store(database) as store:
+        first = store.add_source("first", "在桥上看见了兔子灯。")
+        other = store.add_source("second", "第二次去了同一座桥。")
+        for key, source in [("first_visit", first), ("second_visit", first if same_sources else other)]:
+            store.create(key, "event", title, "看到兔子灯" if key == "first_visit" else "桥上的兔子花灯")
+            if binding != "missing":
+                store.bind(key, source)
+        if binding == "partial":
+            store.bind("second_visit", first)
+    build_index(database, index)
+    engine = Recall(Settings(database, index))
+    result = engine.run(title)
+    assert len(result["selected_refs"]) == (1 if same_sources else 2), result
+    assert result["suppressed"].get("duplicate_event", 0) == int(same_sources)
+    assert len(engine.run(title, mode="lookup")["selected_refs"]) == 2
+    assert len(result["cards"]) == len(result["selected_refs"])
+    cooled = engine.run(title, delivered_ids=["event:second_visit"])
+    assert cooled["selected_refs"] == ([] if same_sources else ["event:first_visit"])
+
+
 def test_domain_exclusion_and_scope_cards_do_not_return_narrative_body(setup):
     engine = Recall(setup)
     assert not engine.run("技术说明", mode="lookup")["selected_refs"]

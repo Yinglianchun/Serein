@@ -159,11 +159,16 @@ class Recall:
         maximum = min(limit, self.policy.max_cards) if mode == "surface" else limit
         chosen = ordered[:maximum]
         with Reader(self.settings.database) as reader:
+            duplicates = event.duplicate_events(reader, (hit['object']['document'] for hit in chosen),
+                                                query.delivered_ids) if mode == 'surface' else set()
             for hit in chosen:
                 # Germany suppresses delivered winners without filling their
                 # slots with less relevant lower-ranked candidates.
                 if mode=='surface' and f"{hit['kind']}:{hit['id']}" in query.delivered_ids:
                     rejected['already_delivered'] += 1
+                    continue
+                if hit['id'] in duplicates:
+                    rejected['duplicate_event'] += 1
                     continue
                 # Materialization always uses current canonical access state.
                 obj = reader.read(hit["id"], with_evidence=with_evidence)

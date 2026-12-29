@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import scene
+from . import event, scene
 from .germany.candidates import CandidateGateway
 from .germany.memory_recall.typed_admission_shadow import evaluate_typed_admission_shadow
 from .germany.memory_recall.typed_candidate_shadow import rerank_lane_with_freshness
@@ -552,10 +552,14 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
         result['pre_cooldown_selected_refs']=[upstream._typed_owner_ref(row) for row in selected]
         suppressed=Counter();hits=[]
         reasons={row['ref']:row['reason'] for row in admission['candidates']}
+        duplicates = event.duplicate_events(search.reader,
+            (snapshot.objects[row['owner_id']]['document'] for row in selected), query.delivered_ids)
         for row in selected:
             ref=upstream._typed_owner_ref(row)
             if ref in query.delivered_ids:
                 suppressed['already_delivered']+=1;continue
+            if row['owner_id'] in duplicates:
+                suppressed['duplicate_event']+=1;continue
             obj=search.reader.read(row['owner_id'],with_evidence=with_evidence)
             if not obj['readable'] or not obj['surface_state']['can_surface']:
                 suppressed['state_changed_before_read']+=1;continue

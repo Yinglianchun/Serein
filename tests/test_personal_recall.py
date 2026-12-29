@@ -110,6 +110,29 @@ def birthday_recall(tmp_path, monkeypatch):
     return Recall(settings, reranker=rank), embedded, ranked
 
 
+def test_semantic_surface_keeps_best_duplicate_without_backfill(birthday_recall):
+    engine, _, _ = birthday_recall
+    database, index = engine.settings.database, engine.settings.index
+    with Store(database) as store:
+        first = store.add_source("first_visit", "在桥上看见了兔子灯。")
+        other = store.add_source("second_visit", "第二次去了同一座桥。")
+        for key, source in [("visit", first), ("copy", first), ("another", other)]:
+            store.create(key, "event", "桥边看灯会", "我们走到桥上看灯。")
+            store.bind(key, source)
+    from serein.recall.index import refresh_index
+    refresh_index(database, index, ["visit", "copy", "another"])
+    with sqlite3.connect(index) as conn:
+        conn.executemany("INSERT OR REPLACE INTO vectors VALUES (?,'[1,0]',2)",
+                         [(key,) for key in ("visit", "copy", "another")])
+    engine.reranker = lambda query, docs: {doc["ref"]: {
+        "event:visit": .98, "event:copy": .99, "event:another": .97,
+    }.get(doc["ref"], .1) for doc in docs}
+    result = engine.run("还记得桥边看灯会吗？", method="semantic", min_cosine=.5, user_utterance=True)
+    assert result["selected_refs"] == ["event:copy"], result
+    assert result["suppressed"]["duplicate_event"] == 1
+    assert [card["id"] for card in result["cards"]] == ["event:copy"]
+
+
 @pytest.mark.parametrize('query,target,rank_query', [
     ('你的生日是什么时候？', 'assistant_birthday', 'Orion的生日是什么时候？'),
     ('还记得你的生日是什么时候吗？', 'assistant_birthday', '还记得Orion的生日是什么时候吗？'),
