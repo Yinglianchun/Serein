@@ -53,6 +53,47 @@ class ManualFallbackTests(unittest.TestCase):
         self.assertEqual(result['manual_fallback']['primary_status'], 'no_match')
         self.assertFalse(result['injected'])
 
+    def test_manual_questions_match_a_chinese_phrase_only_as_fallback(self):
+        with Store(self.settings.database) as store:
+            store.create('wish', 'scene', '冬日', '她写下了今年的圣诞愿望，希望一起看雪。')
+        self.rebuild()
+        for question in ('圣诞愿望', '圣诞愿望是什么', '我的圣诞愿望'):
+            with self.subTest(question=question):
+                result = Services(self.settings).recall(question, method=None, manual_fallback=True)
+                self.assertEqual(result['selected_refs'], ['scene:wish'])
+                self.assertFalse(result['injected'])
+        for mode in ('lookup', 'surface'):
+            result = Recall(self.settings).run('圣诞愿望是什么', mode=mode, method='lexical')
+            self.assertEqual(result['selected_refs'], [])
+
+    def test_partial_chinese_matches_require_enough_context_and_keep_visibility(self):
+        with Store(self.settings.database) as store:
+            store.create('wish', 'scene', '冬日', '圣诞愿望')
+            store.create('archived', 'scene', '过往', '圣诞愿望', lifecycle='archived')
+            store.create('unrelated', 'scene', '春天', '我的圣诞树上有一颗星星')
+        self.rebuild()
+        for query in ('圣诞愿望是什么', '圣诞愿望是什么？'):
+            self.assertEqual(self.retry(query)['selected_refs'], ['scene:wish'])
+            self.assertEqual(self.retry(query, exclude_ids=['scene:wish'])['selected_refs'], [])
+        for query in ('圣诞节是什么', '请说说那年圣诞愿望的全部细节', '圣诞愿望 missing', '“圣诞愿望是什么”'):
+            self.assertEqual(self.retry(query)['selected_refs'], [])
+        self.assertEqual(self.retry('问题', topic='圣诞愿望是什么')['selected_refs'], [])
+
+    def test_partial_chinese_matches_rank_by_coverage_before_the_limit(self):
+        with Store(self.settings.database) as store:
+            store.create('short', 'scene', '圣诞愿望', '愿望')
+            store.create('long', 'scene', '冬日', '她的圣诞愿望是看雪。')
+        self.rebuild()
+        result = self.retry('圣诞愿望是什么', limit=1)
+        self.assertEqual(result['selected_refs'], ['scene:long'])
+
+    def test_full_chinese_match_in_one_lane_prevents_partial_results_in_the_other(self):
+        with Store(self.settings.database) as store:
+            store.create('question', 'event', '问答', '圣诞愿望是什么')
+            store.create('partial', 'scene', '冬日', '圣诞愿望')
+        self.rebuild()
+        self.assertEqual(self.retry('圣诞愿望是什么')['selected_refs'], ['event:question'])
+
     def test_empty_fallback_does_not_retry(self):
         engine = Mock()
         engine.run.return_value = {'status':'no_match', 'selected_refs':[]}

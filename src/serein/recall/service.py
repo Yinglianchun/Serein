@@ -98,13 +98,21 @@ class Recall:
                        delivered_menu_keys=delivered_menu_keys, recall_ablation=recall_ablation,deadline_at=deadline_at)
         pools, candidates = {}, []
         with Search(self.settings.database, self.settings.index) as search:
-            for kind in ("event", "scene"):
-                pool = search.search(text if method == "semantic" else query.search_text, kind=kind, mode=visibility_mode,
-                                     limit=self.policy.candidate_limit, with_evidence=False,
-                                     use_passages=self.policy.passages_enabled and use_passages is not False,
-                                     **({} if recall_ablation=='without_embedding' else options))
-                pools[kind] = {**pool, "items": []}
-                candidates.extend({**hit, "method": pool["method"]} for hit in pool["items"])
+            def collect(**search_options):
+                for kind in ("event", "scene"):
+                    pool = search.search(text if method == "semantic" else query.search_text, kind=kind, mode=visibility_mode,
+                                         limit=self.policy.candidate_limit, with_evidence=False,
+                                         use_passages=self.policy.passages_enabled and use_passages is not False,
+                                         **search_options)
+                    if kind not in pools or pool["items"]:
+                        pools[kind] = {**pool, "items": []}
+                    candidates.extend({**hit, "method": pool["method"]} for hit in pool["items"])
+
+            collect(**({} if recall_ablation == 'without_embedding' else options))
+            # Only a manual retry may relax an unquoted question. A full match
+            # in either lane wins over all partial matches.
+            if surface_only and not candidates and topic is None and query.search_text == text.strip():
+                collect(partial_chinese=True)
             if recall_ablation!='without_cues':
                 known = {hit["id"] for hit in candidates}
                 scene_count = sum(hit["kind"] == "scene" for hit in candidates)

@@ -206,8 +206,27 @@ class Search:
         self.conn.close()
         self.reader.store.close()
 
+    def _chinese_phrase_candidates(self, query_terms):
+        # Require four consecutive characters, then at least half the distinct
+        # query bigrams. Keep BM25 as the tie-breaker for equal coverage.
+        if len(query_terms) < 4 or not all(re.fullmatch(r"[\u3400-\u9fff]{2}", t) for t in query_terms):
+            return []
+        phrases = ('"' + ' '.join(query_terms[i:i + 3]) + '"' for i in range(len(query_terms) - 2))
+        rows = self.conn.execute(
+            "SELECT d.*, terms.title, terms.body, -bm25(terms,0,3,1) AS score "
+            "FROM terms JOIN documents d ON d.id=terms.id "
+            "WHERE terms MATCH ? ORDER BY bm25(terms,0,3,1),d.id", (" OR ".join(phrases),))
+        wanted = set(query_terms)
+        matches = []
+        for row in rows:
+            count = len(wanted.intersection((row['title'] + ' ' + row['body']).split()))
+            if count * 2 >= len(wanted):
+                matches.append((count, row))
+        return [row for _, row in sorted(matches, key=lambda pair: -pair[0])]
+
     def search(self, query, *, kind=None, mode="surface", limit=10, with_evidence=False,
-               query_embedding=None, min_cosine=None, use_passages=False, candidate_ids=None):
+               query_embedding=None, min_cosine=None, use_passages=False, candidate_ids=None,
+               partial_chinese=False):
         """Return current eligible objects, not proof of successful injection.
 
         Surface mode permits only current surfaceable Event/Scene. Explicit lookup
@@ -257,6 +276,8 @@ class Search:
                     previous['score']=max(previous['score'],score)
             candidates=[row for row in merged.values() if row['score']>=min_cosine]
             candidates.sort(key=lambda row: (-row["score"], row["id"]))
+        elif partial_chinese:
+            candidates = self._chinese_phrase_candidates(query_terms)
         else:
             expression = " AND ".join('"' + term.replace('"', '""') + '"' for term in query_terms)
             candidates = self.conn.execute(
