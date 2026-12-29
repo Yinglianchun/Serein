@@ -79,6 +79,24 @@ class ManualFallbackTests(unittest.TestCase):
             self.assertEqual(self.retry(query)['selected_refs'], [])
         self.assertEqual(self.retry('问题', topic='圣诞愿望是什么')['selected_refs'], [])
 
+    def test_question_words_do_not_outrank_the_topic_or_match_on_their_own(self):
+        with Store(self.settings.database) as store:
+            store.create('different', 'scene', '生日', '生日愿望是什么')
+            store.create('moving', 'scene', '毕业', '毕业是什么时候')
+            store.create('tree', 'scene', '装饰', '我的圣诞树')
+            store.create('wish', 'scene', '冬日', '圣诞树和圣诞愿望')
+        self.rebuild()
+        for query in ('圣诞愿望是什么', '我的圣诞愿望'):
+            with self.subTest(query=query):
+                self.assertEqual(self.retry(query)['selected_refs'], ['scene:wish'])
+        self.assertEqual(self.retry('搬家是什么时候')['selected_refs'], [])
+
+    def test_chinese_phrase_must_be_contiguous_in_the_original_text(self):
+        with Store(self.settings.database) as store:
+            store.create('split', 'scene', '例子', '圣诞、诞愿、愿望')
+        self.rebuild()
+        self.assertEqual(self.retry('圣诞愿望是什么')['selected_refs'], [])
+
     def test_partial_chinese_matches_rank_by_coverage_before_the_limit(self):
         with Store(self.settings.database) as store:
             store.create('short', 'scene', '圣诞愿望', '愿望')
@@ -93,6 +111,9 @@ class ManualFallbackTests(unittest.TestCase):
             store.create('partial', 'scene', '冬日', '圣诞愿望')
         self.rebuild()
         self.assertEqual(self.retry('圣诞愿望是什么')['selected_refs'], ['event:question'])
+        without_exact = self.retry('圣诞愿望是什么', exclude_ids=['event:question'])
+        self.assertEqual(without_exact['selected_refs'], ['scene:partial'])
+        self.assertEqual(without_exact['suppressed']['explicitly_excluded'], 1)
 
     def test_empty_fallback_does_not_retry(self):
         engine = Mock()

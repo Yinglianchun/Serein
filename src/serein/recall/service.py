@@ -2,12 +2,28 @@
 
 from collections import Counter
 from dataclasses import replace
+import re
 
 from ..core.reader import Reader
-from .index import Search
+from .index import Search, tokens
 from .policy import RecallPolicy
 from .query import Query
 from . import admission, arc, event, scene
+
+
+def _manual_chinese_phrase(query):
+    if query.topic is not None or query.search_text != query.text.strip():
+        return None
+    terms = tokens(query.search_text)
+    if len(terms) < 4 or not all(re.fullmatch(r"[\u3400-\u9fff]{2}", t) for t in terms):
+        return None
+    from .germany.memory_relevance import recall_topic_query
+    phrase = recall_topic_query(query.search_text)
+    if phrase == query.search_text or phrase not in query.search_text:
+        return None
+    if not re.fullmatch(r"[\u3400-\u9fff]{4,}", phrase) or 2 * len(tokens(phrase)) < len(terms):
+        return None
+    return phrase
 
 
 class Recall:
@@ -99,6 +115,7 @@ class Recall:
         pools, candidates = {}, []
         with Search(self.settings.database, self.settings.index) as search:
             def collect(**search_options):
+                seen = {hit['id'] for hit in candidates}
                 for kind in ("event", "scene"):
                     pool = search.search(text if method == "semantic" else query.search_text, kind=kind, mode=visibility_mode,
                                          limit=self.policy.candidate_limit, with_evidence=False,
@@ -106,13 +123,19 @@ class Recall:
                                          **search_options)
                     if kind not in pools or pool["items"]:
                         pools[kind] = {**pool, "items": []}
-                    candidates.extend({**hit, "method": pool["method"]} for hit in pool["items"])
+                    candidates.extend({**hit, "method": pool["method"]} for hit in pool["items"]
+                                      if hit["id"] not in seen)
 
             collect(**({} if recall_ablation == 'without_embedding' else options))
-            # Only a manual retry may relax an unquoted question. A full match
-            # in either lane wins over all partial matches.
-            if surface_only and not candidates and topic is None and query.search_text == text.strip():
-                collect(partial_chinese=True)
+            # Only an eligible full match should prevent a manual phrase lookup.
+            if surface_only and not any(
+                not scene.domain_rejection(hit["object"]["document"], query, self.policy)
+                and admission.decide(hit, query, self.policy)[0] == "lookup"
+                for hit in candidates
+            ):
+                phrase = _manual_chinese_phrase(query)
+                if phrase:
+                    collect(required_phrase=phrase)
             if recall_ablation!='without_cues':
                 known = {hit["id"] for hit in candidates}
                 scene_count = sum(hit["kind"] == "scene" for hit in candidates)
