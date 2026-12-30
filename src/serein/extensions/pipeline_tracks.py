@@ -2,6 +2,7 @@
 import json
 import re
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from ..core.store import digest, encode
 from . import pipeline_latest as latest
 
@@ -34,7 +35,7 @@ def assert_before(store, cards, before_id, *, routed_ids=()):
                 raise p.RoutingRecoveryError('Pre-routing Track contains future source material: '+card['track_id'])
 
 
-def load_tracks(store, source, session, before_id, message, *, lookback_days=3):
+def load_tracks(store, source, session, before_id, message, *, lookback_days=3, _verified_frames=None):
     """Show tracks with proven routed activity in the preceding N days.
 
     Public API clients need not supply a window identity. The current raw
@@ -71,6 +72,23 @@ def load_tracks(store, source, session, before_id, message, *, lookback_days=3):
             previous=anchors.get(track_id)
             if previous is None or (stamp,row['id'])>(previous[0],previous[1]['id']):
                 anchors[track_id]=(stamp,row)
+
+    # Several candidates may need the same earlier frame. Share a bounded
+    # replay only within this call and only while the caller holds a snapshot.
+    @lru_cache(maxsize=2 if store.conn.in_transaction else 0)
+    def historical_frames(batch_id):
+        from .pipeline_recovery import _frames
+        producer=store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?',(batch_id,)).fetchone()
+        by_source={}
+        if producer:
+            frames = (_verified_frames or {}).get(batch_id) if store.conn.in_transaction else None
+            if frames is None:
+                frames = _frames(store.path,dict(producer))
+            for frame in frames:
+                for key in {m['id'] for m in frame['messages']}:
+                    by_source.setdefault(key,[]).append(frame)
+        return producer,by_source
+
     cards=[]
     for row in store.conn.execute('SELECT id,card_json,scope FROM pipeline_tracks ORDER BY id'):
         anchor=anchors.get(row['id'])
@@ -87,13 +105,12 @@ def load_tracks(store, source, session, before_id, message, *, lookback_days=3):
         # cannot provide an earlier throughline, even when its raw route survives.
         if not bounded:
             from . import pipeline as p
-            from .pipeline_recovery import _frames
-            producer=store.conn.execute('SELECT b.* FROM pipeline_route_provenance r '
-                'JOIN pipeline_batches b ON b.id=r.batch_id WHERE r.raw_id=?',(original['id'],)).fetchone()
+            receipt=store.conn.execute('SELECT batch_id FROM pipeline_route_provenance WHERE raw_id=?',
+                                       (original['id'],)).fetchone()
             historical=None;frame_crosses_start=False
-            if producer:
-                for frame in _frames(store.conn.execute('PRAGMA database_list').fetchone()[2],dict(producer)):
-                    if original['id'] not in {m['id'] for m in frame['messages']}:continue
+            if receipt:
+                producer,by_source=historical_frames(receipt['batch_id'])
+                for frame in by_source.get(original['id'],()):
                     if (max(m['id'] for m in frame['messages'])>=before_id or
                             any(datetime.fromisoformat(m['created_at'].replace('Z','+00:00'))>reference for m in frame['messages'])):
                         frame_crosses_start=True

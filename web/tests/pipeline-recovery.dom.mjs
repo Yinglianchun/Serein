@@ -107,6 +107,15 @@ test('runtime contract in a top-level result still permits other chats to contin
   assert(requests.some(item=>item.url.endsWith('/next')));
   assert(!requests.some(item=>item.url.endsWith('/rebuild')));
 });
+test('an upgraded offset hold offers a boundary check without rerouting',async()=>{
+  const value=held('runtime_contract');
+  value.blocked_scopes[0].check_route_alignment=true;
+  await render(value);
+  assert.match(document.body.textContent,/核对已保存的归线/);
+  assert(!button('继续整理其他聊天'));
+  await click(button('重新校验并继续'));
+  assert.deepEqual(requests.filter(row=>row.body),[{url:'/__serein/pipeline/next',body:{include_recent:true}}]);
+});
 test('ordinary repair still revalidates without silently rebuilding',async()=>{
   await render(held());
   assert(!document.body.textContent.includes('重新校验不会迁移旧计划'));

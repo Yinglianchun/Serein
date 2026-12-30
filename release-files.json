@@ -626,6 +626,7 @@
   "src/serein/recall/embedding_pacing.py",
   "tests/test_index_throughput.py",
   "scripts/benchmark_memory_jobs.py",
+  "scripts/benchmark_route_alignment.py",
   "web/tests/index-throughput.dom.mjs",
   "web/tests/recall-trial.test.mjs",
   "src/serein/api/pipeline_progress.py",
