@@ -290,6 +290,7 @@ test('gateway separates web auth from API auth, saves settings and streams respo
     assert.equal((await fetch(base+'/__serein/pipeline/rebuild',{headers:auth})).status,405);
     for(const [action,body] of [['recovery-preview',{batch_id:'pipeline:synthetic',max_input_chars:5000}],
       ['skip-batch',{batch_id:'pipeline:synthetic',confirm:'SKIP_PIPELINE_BATCH'}],
+      ['skip-batch',{batch_id:'pipeline:synthetic',confirm:'SKIP_PIPELINE_BATCH',deferred_revision:'checked'}],
       ['rebatch',{batch_id:'pipeline:synthetic',confirm:'REBATCH_PIPELINE_BATCH',max_input_chars:5000}],
       ['resume-pending',{pending_id:17,replan:false}],
       ['resolve-pending',{pending_id:17,revision:'snapshot',confirm:'RESOLVE_PROCESSED_PENDING'}]]){

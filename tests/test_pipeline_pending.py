@@ -269,20 +269,27 @@ def test_isolation_manifest_tampering_stops_before_model_or_settlement(settings,
         assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0]==0
 
 
-def test_unchanged_deferred_cut_does_not_create_another_batch(settings):
+async def deferred_one_round(role,request):
+    assert role!='event_writer'
+    output=output_for(role,request)
+    if role=='event_curator':
+        output['decision_review']['events'][0]['admission']={'closed_by':None}
+    return output
+
+
+def deferred_cut(settings, expected_ids=(1,2)):
     ingest(settings)
     save_settings(settings.database,{'pipeline':{'round_gate_enabled':True}})
-    async def one_round(role,request):
-        assert role!='event_writer'
-        output=output_for(role,request)
-        if role=='event_curator':
-            output['decision_review']['events'][0]['admission']={'closed_by':None}
-        return output
-    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=one_round))
+    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=deferred_one_round))
     assert result['pending']==2 and result['events']==0
     assert result['settlement']['writer_stage']=='not_started'
     reason,=result['settlement']['reasons']
-    assert reason['source_ids']==[1,2] and '目前有 1 轮完整交流' in reason['reason']
+    assert reason['source_ids']==list(expected_ids) and '目前有 1 轮完整交流' in reason['reason']
+    return result
+
+
+def test_unchanged_deferred_cut_does_not_create_another_batch(settings):
+    result=deferred_cut(settings)
     with Store(settings.database) as store:
         item=pending.entries(store.conn)[0]
         assert item['settlement']==result['settlement']
@@ -1127,3 +1134,126 @@ def test_optional_pending_checks_agent_delivery_size(settings):
     save_settings(settings.database,{'pipeline':{'max_prompt_chars':limit}})
     assert p.context_request_fits(settings.database,batch,request,'event_curator:0:context',synthetic_runner)
     assert not p.context_request_fits(settings.database,batch,request,'event_curator:0:context',None)
+
+def deferred_preview(settings, expected_ids=(1,2)):
+    from fastapi.testclient import TestClient
+    from serein.api.http import create_app
+    result=deferred_cut(settings,expected_ids)
+    client=TestClient(create_app(settings,token='synthetic',live=True),headers={'Authorization':'Bearer synthetic'})
+    item,=client.get('/v1/pipeline/status').json()['pending_materials']
+    assert item['resume_requires_replan'] and item['can_skip']
+    body={'batch_id':result['batch_id']}
+    preview=client.post('/v1/pipeline/recovery-preview',json=body).json()
+    assert preview['originals']==2 and not preview['can_rebatch']
+    return client,{**body,'deferred_revision':preview['deferred_revision'],'confirm':'SKIP_PIPELINE_BATCH'}
+
+
+def test_skip_deferred_http(settings,monkeypatch):
+    from serein.extensions import pipeline_recovery as recovery
+    from serein.compat.raw_archive import raw_archive
+    raw_archive(settings).ingest([
+        {'source_event_id':str(i),'session_id':'published','role':role,'text':'Earlier synthetic event',
+         'created_at':f'2024-12-01T00:0{i}:00Z'} for i,role in enumerate(('user','assistant'))],source='test')
+    assert asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))['events']==1
+    client,body=deferred_preview(settings,(3,4))
+    path='/v1/pipeline/skip-batch'
+    monkeypatch.setattr(p,'job',lambda *args,**kwargs:pytest.fail('model requested'))
+    def snapshot():
+        with Store(settings.database,read_only=True) as store:
+            return [[tuple(r) for r in store.conn.execute('SELECT * FROM '+table+' ORDER BY rowid')]
+                    for table in ('raw_events','pipeline_jobs','pipeline_attempts','pipeline_routes',
+                                  'pipeline_route_provenance','fact_events')]
+    before=snapshot()
+    assert client.post(path,json={**body,'confirm':''}).status_code==400
+    assert client.post(path,json={**body,'deferred_revision':'stale'}).is_client_error
+    assert client.post(path,json={'batch_id':body['batch_id'],'confirm':body['confirm']}).is_client_error
+    assert client.post('/v1/pipeline/rebatch',json={**body,'confirm':'REBATCH_PIPELINE_BATCH','max_input_chars':2000}).is_client_error
+    assert client.post(path,json=body).json()['skipped_originals']==2
+    assert client.post(path,json=body).is_client_error
+    assert snapshot()==before
+    item,=client.get('/v1/pipeline/status').json()['pending_materials']
+    assert item['status']=='resolved_skipped' and not item['can_skip']
+    with Store(settings.database) as store:
+        assert [tuple(r) for r in store.conn.execute('SELECT raw_id,outcome FROM raw_processing WHERE raw_id>2 ORDER BY raw_id')]==[
+            (3,'manual_skip'),(4,'manual_skip')]
+        batch,=store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?',(body['batch_id'],))
+        assert batch['status']=='done'
+        data=json.loads(batch['input_json'])
+        assert recovery.recover_cached_routes(settings.database,data,data['routing_result']['assignments'])
+    assert p.new_batch(settings.database,True) is None
+
+
+@pytest.mark.parametrize('change',[
+    "UPDATE pipeline_pending_materials SET status='running'",
+    "UPDATE pipeline_pending_materials SET source_ids_json='[1]'",
+    "UPDATE pipeline_batches SET status='pending'",
+    "UPDATE pipeline_batches SET result_json=json_set(result_json,'$.processed_originals',1)",
+    "INSERT INTO raw_processing VALUES (1,'other','settled')",
+    "INSERT INTO pipeline_jobs SELECT 'writer',id,'event_writer:0:0','{}',NULL FROM pipeline_batches",
+    "UPDATE pipeline_route_provenance SET batch_id='missing'",
+    "INSERT INTO fact_event_settlement_operations SELECT id,'synthetic','{}','2025-01-01' FROM pipeline_batches",
+    "UPDATE pipeline_pending_materials SET source_ids_json='[1,2,2]'",
+    "UPDATE pipeline_routes SET route_json='{}'",
+    "UPDATE pipeline_jobs SET request_json='{}' WHERE role='event_curator:0'",
+    "DELETE FROM pipeline_jobs WHERE role='event_curator:0'",
+    """INSERT INTO pipeline_batches(id,scope,input_json,status) VALUES ('other','other','{}','pending');
+       INSERT INTO pipeline_jobs VALUES ('reader','other','event_curator:0','{}','{"adopt_pending_material_ids":[1]}')""",
+    "UPDATE raw_events SET text='different' WHERE id=1",
+    "INSERT INTO pipeline_batches(id,scope,input_json,status) SELECT 'other',scope,input_json,'pending' FROM pipeline_batches",
+    """INSERT INTO pipeline_batches(id,scope,input_json,status) VALUES ('other','other','{}','waiting_materials');
+       INSERT INTO pipeline_jobs VALUES ('reader','other','event_curator:0','{}','{"context_request":{"pending_material_id":1}}')""",
+])
+def test_deferred_skip_rechecks_after_preview(settings,change):
+    client,body=deferred_preview(settings)
+    with Store(settings.database) as store:
+        store.conn.executescript(change)
+    assert client.post('/v1/pipeline/skip-batch',json=body).is_client_error
+    with Store(settings.database) as store:
+        assert not store.conn.execute("SELECT 1 FROM raw_processing WHERE outcome='manual_skip'").fetchone()
+        assert not store.conn.execute("SELECT 1 FROM pipeline_pending_materials WHERE status='resolved_skipped'").fetchone()
+
+
+def test_deferred_skip_rollback_and_concurrent_confirmation(settings):
+    from concurrent.futures import ThreadPoolExecutor
+    client,body=deferred_preview(settings)
+    path='/v1/pipeline/skip-batch'
+    with Store(settings.database) as store:
+        store.conn.execute("""CREATE TRIGGER stop_close BEFORE UPDATE OF status ON pipeline_pending_materials
+            WHEN NEW.status='resolved_skipped' BEGIN SELECT RAISE(ABORT,'synthetic rollback'); END""")
+    assert client.post(path,json=body).status_code==503
+    with Store(settings.database) as store:
+        assert not store.conn.execute('SELECT 1 FROM raw_processing').fetchone()
+        assert pending.entries(store.conn)[0]['can_skip']
+        store.conn.execute('DROP TRIGGER stop_close')
+    with ThreadPoolExecutor(2) as pool:
+        responses=list(pool.map(lambda _:client.post(path,json=body),range(2)))
+    assert sum(r.json().get('status')=='skipped_batch' for r in responses)==1
+    with Store(settings.database) as store:
+        assert store.conn.execute("SELECT count(*) FROM raw_processing WHERE outcome='manual_skip'").fetchone()[0]==2
+
+
+def test_deferred_skip_after_runtime_upgrade(settings,monkeypatch):
+    from serein.extensions import pipeline_recovery as recovery
+    result=deferred_cut(settings)
+    monkeypatch.setattr(p,'runtime_revision',lambda:'synthetic-upgrade')
+    preview=recovery.recovery_preview(settings.database,result['batch_id'])
+    receipt=asyncio.run(recovery.recover_batch(settings.database,result['batch_id'],'skip','SKIP_PIPELINE_BATCH',
+                                               deferred_revision=preview['deferred_revision']))
+    assert receipt['skipped_originals']==2
+
+
+def test_deferred_skip_excludes_unanswered_tail(settings):
+    from serein.compat.raw_archive import raw_archive
+    from serein.extensions import pipeline_recovery as recovery
+    ingest(settings)
+    raw_archive(settings).ingest([{'source_event_id':'tail','session_id':'books','role':'user',
+                                   'text':'New question','created_at':'2025-01-01T00:02:00Z'}],source='test')
+    save_settings(settings.database,{'pipeline':{'round_gate_enabled':True}})
+    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=deferred_one_round))
+    preview=recovery.recovery_preview(settings.database,result['batch_id'])
+    assert preview['originals']==2
+    asyncio.run(recovery.recover_batch(settings.database,result['batch_id'],'skip','SKIP_PIPELINE_BATCH',
+                                       deferred_revision=preview['deferred_revision']))
+    with Store(settings.database) as store:
+        assert not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=3').fetchone()
+        assert store.conn.execute('SELECT count(*) FROM pipeline_routes').fetchone()[0]==3
