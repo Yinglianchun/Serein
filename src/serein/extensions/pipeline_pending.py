@@ -358,6 +358,15 @@ def resume(database,pending_id,*,replan=False):
     with Store(database) as store,store.transaction(immediate=True):
         row=store.conn.execute("SELECT pm.*,b.input_json,b.status AS batch_status,b.rowid AS queue_order,b.result_json AS previous_result FROM pipeline_pending_materials pm JOIN pipeline_batches b ON b.id=pm.batch_id WHERE pm.id=? AND pm.status='open'",(pending_id,)).fetchone()
         if row is None:raise Conflict('待办已被领取或完成，请刷新')
+        if not replan and row['batch_status']=='needs_repair' and row['kind']=='unrouted':
+            from .pipeline_recovery import realign_held_batch, range_hold
+            from ..deployment import read_from_store
+            held=store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?',(row['batch_id'],)).fetchone()
+            aligned=realign_held_batch(store,held,read_from_store(store)['pipeline'])
+            if aligned:return {'status':'resumed','batch_id':aligned['id']}
+            if (range_hold(json.loads(held['result_json'] or '{}')) and not store.conn.execute(
+                    'SELECT 1 FROM pipeline_jobs WHERE batch_id=?',(held['id'],)).fetchone()):
+                raise Conflict('归线范围仍无法核对，待办已保留。请在原话整理中校验，或核对后明确重新归线。')
         data=json.loads(row['input_json']);ids=set(json.loads(row['source_ids_json']))
         if data.get('isolation_parent') and replan and row['batch_status']!='done':
             from .pipeline_groups import detach_for_recovery

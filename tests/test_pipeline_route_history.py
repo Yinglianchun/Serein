@@ -771,3 +771,252 @@ def test_history_reset_uses_accepted_routing_independently_of_later_status(setti
         cards, _ = p.track_state.load_tracks(store, 'test', 'books', 5, p.task_message)
         assert len(cards) == 1 and cards[0]['track_id'].endswith('_0043')
         assert cards[0]['recent_source_message_ids'] == [4]
+
+
+def daytime_backlog(settings, monkeypatch, *, count=188, processed=32):
+    from test_route_scope_holds import api
+    from serein.compat.raw_archive import raw_archive
+
+    def respond(request):
+        out = output_for(request['role'], request)
+        if request['role'] == 'track_router':
+            out['track_updates'][0]['throughline'] = 'Through message ' + str(request['messages'][-1]['id'])
+        return out
+
+    calls = api(settings, monkeypatch, respond)
+    raw_archive(settings).ingest([
+        {'source_event_id': str(i), 'session_id': 'day', 'role': 'user' if i % 2 else 'assistant',
+         'text': f'Book club plan {i}', 'created_at': '2025-01-01T00:00:00Z'}
+        for i in range(1, count + 1)], source='test')
+    asyncio.run(p.flush_routes(settings.database))
+    frames = [[m['id'] for m in r['messages']] for r in calls]
+    assert [len(x) for x in frames] == [40] * (count // 40) + ([count % 40] if count % 40 else [])
+    with Store(settings.database) as store:
+        store.conn.execute("INSERT INTO raw_processing SELECT id,'earlier','settled' FROM raw_events WHERE id<=?",
+                           (processed,))
+    calls.clear()
+    return calls
+
+
+def continue_pipeline(settings):
+    client = TestClient(create_app(settings, token='test', live=True), headers={'Authorization': 'Bearer test'})
+    task = client.post('/v1/pipeline/next', json={'include_recent': True}).json()
+    assert task['status'] == 'queued'
+    return asyncio.run(work_tasks.execute(settings.database, 'pipeline',
+        lambda: work_tasks.work(settings, 'pipeline', task['arguments']), queued_id=task['run_id']))
+
+
+def test_continue_settles_offset_daytime_frames_without_future_cards(settings, monkeypatch):
+    calls = daytime_backlog(settings, monkeypatch)
+    with Store(settings.database, read_only=True) as store:
+        receipts = list(store.conn.execute('SELECT * FROM pipeline_route_provenance ORDER BY raw_id'))
+    result = continue_pipeline(settings)
+    assert result['status'] == 'current', result
+    assert not any(r['role'] == 'track_router' for r in calls)
+    components = [r['component'] for r in calls if r['role'] == 'event_curator']
+    assert [len(c['messages']) for c in components] == [8, 40, 40, 40, 28]
+    assert [m['id'] for c in components for m in c['messages']] == list(range(33, 189))
+    for component in components:
+        upper = component['messages'][-1]['id']
+        assert component['track_cards'][0]['throughline'] == f'Through message {upper}'
+        assert all(m['id'] <= upper for m in component['context_messages'])
+    with Store(settings.database, read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0] == 188
+        assert list(store.conn.execute('SELECT * FROM pipeline_route_provenance ORDER BY raw_id')) == receipts
+
+
+def frozen_offset_hold(settings, monkeypatch, *, upgrade=True, count=88):
+    # Simulate the old planner and a published, pre-upgrade daytime producer.
+    with monkeypatch.context() as old:
+        old.setattr(recovery, 'aligned_prefix', lambda *args: None)
+        if upgrade:
+            old.setattr(p, 'runtime_revision', lambda: 'before-frame-alignment')
+        calls = daytime_backlog(settings, monkeypatch, count=count)
+        result = asyncio.run(p.advance(settings.database, include_recent=True))
+        assert result['status'] == 'needs_repair' and result['reason'] == recovery.RANGE_ERROR
+        assert not calls
+        with Store(settings.database, read_only=True) as store:
+            batch = dict(store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?', (result['batch_id'],)).fetchone())
+            original = json.loads(batch['input_json'])
+            assert [m['id'] for m in original['routing_messages']] == list(range(33, 73))
+    p.initialize(settings.database)
+    return batch, calls
+
+
+@pytest.mark.parametrize('upgrade,targeted', [(False, False), (True, False), (True, True)])
+def test_continue_revalidates_only_the_untouched_offset_hold(settings, monkeypatch, upgrade, targeted):
+    old, calls = frozen_offset_hold(settings, monkeypatch, upgrade=upgrade)
+    db = settings.database
+    client = TestClient(create_app(settings, token='test', live=True), headers={'Authorization': 'Bearer test'})
+    status = client.get('/v1/pipeline/status').json()
+    hold, = status['blocked_scopes']
+    assert hold['check_route_alignment'] is True
+    if upgrade:
+        assert hold['repair_kind'] == 'runtime_contract'
+    # Neither initialization nor scheduled work may replace the reservation.
+    assert asyncio.run(p.advance(db, include_recent=True))['status'] == 'needs_repair'
+    assert not calls
+    with Store(db, read_only=True) as store:
+        producer = store.conn.execute("SELECT * FROM pipeline_batches WHERE status='routed'").fetchone()
+        before = list(store.conn.execute('SELECT * FROM pipeline_route_provenance ORDER BY raw_id'))
+        assert store.conn.execute("SELECT status FROM pipeline_batches WHERE id=?", (old['id'],)).fetchone()[0] == 'needs_repair'
+    if targeted:
+        body = {'pending_id': status['pending_materials'][0]['id'], 'replan': False}
+        resumed = client.post('/v1/pipeline/resume-pending', json=body).json()
+        assert resumed['status'] == 'resumed' and not calls
+        assert client.post('/v1/pipeline/resume-pending', json=body).status_code == 400
+    assert continue_pipeline(settings)['status'] == 'current'
+    assert [len(r['component']['messages']) for r in calls if r['role'] == 'event_curator'] == [8, 40, 8]
+    assert not any(r['role'] == 'track_router' for r in calls)
+    with Store(db, read_only=True) as store:
+        retained = store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?', (old['id'],)).fetchone()
+        audit = json.loads(retained['result_json'])
+        assert retained['status'] == 'superseded_repair' and retained['input_json'] == old['input_json']
+        assert audit['recovery_action'] == 'align_route_frames' and audit['aligned_route_end'] == 40
+        assert recovery.range_hold(audit['previous_result'])
+        assert store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?', (producer['id'],)).fetchone() == producer
+        assert list(store.conn.execute('SELECT * FROM pipeline_route_provenance ORDER BY raw_id')) == before
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0] == 88
+        assert not store.conn.execute("SELECT 1 FROM pipeline_pending_materials WHERE status IN ('open','running')").fetchone()
+    calls.clear()
+    assert continue_pipeline(settings)['status'] == 'current' and not calls
+    with pytest.raises(Conflict):
+        asyncio.run(recovery.rebuild(db, old['id'], 'REBUILD_PIPELINE_BATCH'))
+
+
+def test_next_offset_after_confirmed_rebuild_keeps_the_published_event(settings, monkeypatch):
+    old, calls = frozen_offset_hold(settings, monkeypatch, count=188)
+    db = settings.database
+    rebuilt = asyncio.run(recovery.rebuild(db, old['id'], 'REBUILD_PIPELINE_BATCH'))
+    first = asyncio.run(p.advance(db, include_recent=True))
+    assert first['batch_id'] == rebuilt['batch_id'] and first['processed_originals'] == 40
+    with Store(db, read_only=True) as store:
+        event = store.conn.execute('SELECT * FROM fact_events').fetchone()
+        before = list(store.conn.execute('SELECT * FROM pipeline_route_provenance ORDER BY raw_id'))
+    calls.clear()
+    assert continue_pipeline(settings)['status'] == 'current'
+    assert [len(r['component']['messages']) for r in calls if r['role'] == 'event_curator'] == [8, 40, 40, 28]
+    assert not any(r['role'] == 'track_router' for r in calls)
+    with Store(db, read_only=True) as store:
+        assert store.conn.execute('SELECT * FROM fact_events WHERE item_id=?', (event['item_id'],)).fetchone() == event
+        assert list(store.conn.execute('SELECT * FROM pipeline_route_provenance ORDER BY raw_id')) == before
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0] == 188
+
+
+@pytest.mark.parametrize('damage', ['gap', 'missing_link', 'bad_link', 'scope', 'partial_job', 'hash',
+                                    'budget', 'partial_exchange', 'wrong_snapshot'])
+def test_offset_never_uses_an_unproved_or_oversized_frame(settings, monkeypatch, damage):
+    from serein.deployment import save_settings
+    db = settings.database
+    calls = daytime_backlog(settings, monkeypatch, count=88, processed=33 if damage == 'partial_exchange' else 32)
+    with Store(db) as store:
+        if damage in ('gap', 'missing_link'):
+            store.conn.execute('DELETE FROM pipeline_route_provenance WHERE raw_id=55')
+            if damage == 'gap':
+                store.conn.execute('DELETE FROM pipeline_routes WHERE raw_id=55')
+        elif damage == 'bad_link':
+            store.conn.execute("UPDATE pipeline_route_provenance SET route_json='{}' WHERE raw_id=55")
+        elif damage == 'scope':
+            store.conn.execute("UPDATE pipeline_batches SET scope='elsewhere' WHERE status='routed'")
+        elif damage == 'partial_job':
+            store.conn.execute("UPDATE pipeline_jobs SET output_json=NULL WHERE role='track_router:1'")
+        elif damage == 'hash':
+            row = store.conn.execute("SELECT * FROM pipeline_jobs WHERE role='track_router:1'").fetchone()
+            request = json.loads(row['request_json'])
+            proof = request['routing_frame']
+            del proof['source_hashes']['55']
+            proof['source_hashes_sha256'] = p.digest(encode(proof['source_hashes']))
+            store.conn.execute('UPDATE pipeline_jobs SET request_json=? WHERE id=?', (encode(request), row['id']))
+        elif damage == 'wrong_snapshot':
+            store.conn.execute("""UPDATE pipeline_batches SET input_json=json_set(input_json,
+                '$.routing_result.assignments[50].routing_role','routine') WHERE status='routed'""")
+        elif damage == 'budget':
+            save_settings(db, {'pipeline': {'max_input_chars': 100}})
+        before = list(store.conn.execute('SELECT * FROM pipeline_route_provenance ORDER BY raw_id'))
+    result = asyncio.run(p.advance(db, include_recent=True))
+    assert result['status'] == 'needs_repair' and not calls
+    with Store(db, read_only=True) as store:
+        batch = json.loads(store.conn.execute("SELECT input_json FROM pipeline_batches WHERE status='needs_repair'").fetchone()[0])
+        assert 'aligned_route_end' not in batch and 'routing_result' not in batch
+        assert list(store.conn.execute('SELECT * FROM pipeline_route_provenance ORDER BY raw_id')) == before
+        assert not store.conn.execute("SELECT 1 FROM raw_processing WHERE operation_id<>'earlier'").fetchone()
+
+
+@pytest.mark.parametrize('damage', ['processed', 'receipt', 'changed', 'downstream', 'components', 'reservation'])
+def test_offset_hold_preserves_conflicts_and_allows_other_chats(settings, monkeypatch, damage):
+    old, calls = frozen_offset_hold(settings, monkeypatch)
+    db = settings.database
+    with Store(db) as store:
+        if damage == 'processed':
+            store.conn.execute("INSERT INTO raw_processing VALUES (72,'other','settled')")
+        elif damage == 'receipt':
+            store.conn.execute("INSERT INTO fact_event_settlement_operations VALUES (?,'hash','{}','2025-01-01')", (old['id'],))
+        elif damage == 'changed':
+            store.conn.execute("UPDATE raw_events SET text='changed' WHERE id=72")
+        elif damage == 'downstream':
+            store.conn.execute("INSERT INTO pipeline_jobs VALUES (?,?,'event_curator:0','{}','{}')",
+                               (old['id'] + ':event_curator:0', old['id']))
+        elif damage == 'components':
+            store.conn.execute('UPDATE pipeline_batches SET input_json=? WHERE id=?',
+                               (encode({**json.loads(old['input_json']), 'components': []}), old['id']))
+        else:
+            store.conn.execute("UPDATE pipeline_pending_materials SET source_ids_json='[33,34]'")
+        def snapshot():
+            return [list(store.conn.execute(sql, (old['id'],))) for sql in (
+                'SELECT * FROM pipeline_batches WHERE id=?', 'SELECT * FROM pipeline_jobs WHERE batch_id=?',
+                'SELECT * FROM pipeline_pending_materials WHERE batch_id=?')]
+        before = snapshot()
+        ingest(settings)  # second session
+        result = continue_pipeline(settings)
+        assert result['status'] == 'needs_repair' and result['events'] == 1
+        assert snapshot() == before
+        assert all(r['batch_id'] != old['id'] for r in calls)
+        assert store.conn.execute('SELECT count(*) FROM raw_processing WHERE raw_id BETWEEN 33 AND 88').fetchone()[0] == (damage == 'processed')
+
+
+def test_offset_replacement_and_reservation_release_roll_back_together(settings, monkeypatch):
+    old, calls = frozen_offset_hold(settings, monkeypatch)
+    db = settings.database
+    with Store(db) as store:
+        def snapshot():
+            return [list(store.conn.execute('SELECT * FROM ' + table + ' ORDER BY rowid')) for table in (
+                'pipeline_batches', 'pipeline_pending_materials', 'pipeline_jobs', 'pipeline_routes',
+                'pipeline_route_provenance', 'raw_events', 'raw_processing', 'fact_events')]
+        before = snapshot()
+        store.conn.execute("""CREATE TRIGGER abort_alignment BEFORE UPDATE ON pipeline_pending_materials
+            WHEN NEW.status <> OLD.status BEGIN SELECT RAISE(ABORT,'interrupted release'); END""")
+        with pytest.raises(sqlite3.IntegrityError, match='interrupted release'):
+            asyncio.run(p.advance(db, include_recent=True, retry_repair=True))
+        assert snapshot() == before and not calls
+        store.conn.execute('DROP TRIGGER abort_alignment')
+    assert continue_pipeline(settings)['status'] == 'current'
+
+
+@pytest.mark.parametrize('damage', ['lost_link', 'lost_frame'])
+def test_aligned_plan_cannot_fall_back_to_a_legacy_or_missing_receipt(settings, monkeypatch, damage):
+    calls = daytime_backlog(settings, monkeypatch, count=88)
+    batch = p.new_batch(settings.database, True)
+    assert json.loads(batch['input_json'])['aligned_route_end'] == 40
+    with Store(settings.database) as store:
+        if damage == 'lost_link':
+            store.conn.execute('DELETE FROM pipeline_route_provenance WHERE raw_id=34')
+        else:
+            store.conn.execute("""UPDATE pipeline_jobs SET request_json=json_remove(request_json,'$.routing_frame')
+                WHERE role='track_router:0'""")
+    result = asyncio.run(p.advance(settings.database, include_recent=True))
+    assert result['status'] == 'needs_repair' and not calls
+
+
+def test_missing_cache_cannot_turn_a_range_recheck_into_an_implicit_reroute(settings, monkeypatch):
+    old, calls = frozen_offset_hold(settings, monkeypatch, upgrade=False)
+    with Store(settings.database) as store:
+        # No separate load_tracks error to stop an accidental fresh Router call.
+        store.conn.execute("UPDATE pipeline_batches SET input_json=json_remove(input_json,'$.routing_evidence_error') "
+                           "WHERE id=?", (old['id'],))
+        store.conn.execute('DELETE FROM pipeline_route_provenance')
+        store.conn.execute('DELETE FROM pipeline_routes')
+        pending_id = store.conn.execute('SELECT id FROM pipeline_pending_materials').fetchone()[0]
+    with pytest.raises(Conflict, match='待办已保留'):
+        p.pending_materials.resume(settings.database, pending_id)
+    result = continue_pipeline(settings)
+    assert result['status'] == 'needs_repair' and not calls

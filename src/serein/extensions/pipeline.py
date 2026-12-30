@@ -219,7 +219,9 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
         held_scopes.update(row[0] for row in store.conn.execute("SELECT scope FROM pipeline_pending_materials WHERE status IN ('open','running') AND kind='unrouted'"))
         if retry_repair:
             old=store.conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.status='needs_repair' AND "+SCOPE_HEAD+" ORDER BY "+QUEUE_ORDER+" LIMIT 1").fetchone()
-            if old:return dict(old)
+            if old:
+                from .pipeline_recovery import realign_held_batch
+                return realign_held_batch(store,old,policy) or dict(old)
         if include_recent:
             resumed=store.conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.status='routing_only' AND "+SCOPE_HEAD+" ORDER BY "+QUEUE_ORDER+" LIMIT 1").fetchone()
             if resumed:return dict(resumed)
@@ -336,6 +338,12 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                 recent=_recent_context(store.conn,eligible[0])
                 data={'contract':CONTRACT,'runtime_revision':runtime_revision(),'input_policy':policy,'messages':stable,'parked':parked,'routing_messages':eligible,'tracks':tracks,'next_track_ordinal':ordinal,'scope':scope,'source':source,'recent':recent,'day':watermark.date().isoformat(),'settlement_watermark':watermark.isoformat()}
                 if routing_error:data['routing_evidence_error']=routing_error
+                from .pipeline_recovery import aligned_prefix
+                try:
+                    aligned=aligned_prefix(store,data,policy)
+                except (AttributeError,IndexError,KeyError,TypeError,ValueError):
+                    aligned=None  # Normal cache recovery reports invalid evidence on the original range.
+                if aligned:data.update(aligned)
                 key='pipeline:'+digest(encode(data))
                 existing=store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(key,)).fetchone()
                 if existing:continue
@@ -405,7 +413,11 @@ def cached_route_result(database,data):
         rows=[store.conn.execute('SELECT route_json FROM pipeline_routes WHERE raw_id=?',(key,)).fetchone() for key in expected]
         # A removed cache row may still have an intact recorded producer.
         rows=[row or store.conn.execute('SELECT route_json FROM pipeline_route_provenance WHERE raw_id=?',(key,)).fetchone() for key,row in zip(expected,rows)]
-        if not rows or not all(rows):return None
+        if not rows or not all(rows):
+            from .pipeline_recovery import _crosses_frame, RANGE_ERROR
+            if data.get('aligned_route_end') or (expected and _crosses_frame(store.conn,expected)):
+                raise RoutingRecoveryError(RANGE_ERROR)
+            return None
         try:assignments=[json.loads(row[0]) for row in rows]
         except (TypeError,ValueError) as error:
             raise RoutingRecoveryError('cached route JSON is invalid') from error
@@ -2055,7 +2067,7 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
                 raise RoutingRecoveryError('Frozen route evidence remains incomplete; explicitly rebuild to reroute.')
             await _publish_routes(database,batch,data,runner)
             return {'status':'routed','batch_id':batch['id'],'scope':data['scope']}
-        from .pipeline_recovery import assert_downstream_snapshot
+        from .pipeline_recovery import assert_downstream_snapshot, range_hold, RANGE_ERROR
         assert_downstream_snapshot(database,batch,data)
         routed=data.get('routing_result')
         if routed is None:
@@ -2064,6 +2076,8 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
             else:
                 routed=None if data.get('ignore_route_cache') else cached_route_result(database,data)
                 if routed is None:
+                    if batch['status']=='needs_repair' and range_hold(json.loads(batch['result_json'] or '{}')):
+                        raise RoutingRecoveryError(RANGE_ERROR)
                     if data.get('routing_evidence_error'):
                         raise RoutingRecoveryError(data['routing_evidence_error'])
                     if 'components' in data:
@@ -2240,6 +2254,12 @@ def scope_holds(database,*,include_recent=True):
                  'scope':row['scope'],'hold_status':row['status']}
                 for row in store.conn.execute("SELECT * FROM pipeline_batches WHERE status IN "
                     "('needs_repair','paused_failure','retry_wait','routing_only') ORDER BY rowid")]
+        from .pipeline_recovery import range_hold
+        for hold in holds:
+            if (hold['hold_status']=='needs_repair' and hold['batch_id'].startswith('pipeline:')
+                    and range_hold(hold) and not store.conn.execute(
+                        'SELECT 1 FROM pipeline_jobs WHERE batch_id=?',(hold['batch_id'],)).fetchone()):
+                hold['check_route_alignment']=True
         holds.extend(_unrouted_holds(store.conn,{h['scope'] for h in holds},include_recent))
         return holds
 

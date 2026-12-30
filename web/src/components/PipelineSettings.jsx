@@ -33,7 +33,7 @@ export function PipelineSettings({onOpenSummary,active=true}) {
   const repairHold=holds.find(item=>item.hold_status==='needs_repair');
   const needsRepair=work?.status==='needs_repair'||work?.result?.status==='needs_repair'||Boolean(repairHold);
   const repairInfo=repairHold||(work?.result?.status==='needs_repair'?work.result:work);
-  const runtimeContractRepair=needsRepair&&repairInfo?.repair_kind==='runtime_contract';
+  const runtimeContractRepair=needsRepair&&repairInfo?.repair_kind==='runtime_contract'&&!repairInfo.check_route_alignment;
   const failure=work?.error||(needsRepair?work?.result?.reason:'');
   const candidateOverflows=work?.result?.candidate_overflow_deferrals||[];
   const curatorOmissions=work?.result?.curator_omission_deferrals||[];
@@ -236,7 +236,7 @@ export function PipelineSettings({onOpenSummary,active=true}) {
           <button type="button" disabled={busy||running} onClick={()=>retryImage(image.sha256)} aria-label="重试这张图片" title="重试这张图片">重试</button></p>)}
       </details>}
       {holds.filter(item=>item.hold_status!=='paused_failure').map(item=><p className="import-error" key={item.batch_id}>
-        聊天 <code>{item.scope}</code>：{item.hold_status==='needs_repair'?(item.repair_kind==='runtime_contract'?'旧计划版本已变化':'归线证据待修复'):item.hold_status==='retry_wait'?'等待有限重试':'归线尚未完成'}。{item.repair_kind==='runtime_contract'?'重新校验不会迁移旧计划；请先查看重建确认。':displayPipelineReason(item.reason)}
+        聊天 <code>{item.scope}</code>：{item.hold_status==='needs_repair'?(item.repair_kind==='runtime_contract'?'旧计划版本已变化':'归线证据待修复'):item.hold_status==='retry_wait'?'等待有限重试':'归线尚未完成'}。{item.check_route_alignment?'整理范围可能跨过了归线分段。点“校验”核对已保存的归线，能确认边界时会先整理到该段末尾，剩余原话留给后续批次。':item.repair_kind==='runtime_contract'?'重新校验不会迁移旧计划；请先查看重建确认。':displayPipelineReason(item.reason)}
         {item.next_retry_at&&<> 下次重试：{new Date(item.next_retry_at).toLocaleString()}。</>}
         {' '}原文保留，此聊天按序等待，其他聊天可继续；当日尚未全部结算。
         {item.hold_status==='needs_repair'&&<button type="button" disabled={busy||running} onClick={()=>beginRebuild(item.batch_id)} aria-label="查看重建确认" title="查看重建确认">重建</button>}
