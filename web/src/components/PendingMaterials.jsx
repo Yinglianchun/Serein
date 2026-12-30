@@ -124,7 +124,12 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
   }
   async function previewRecovery(item,action='split'){
     if(busy||running)return;setBusy(true);setError('');
-    try{setPreview({...await call('recovery-preview',{batch_id:item.batch_id,...(action==='skip'?{}:{max_input_chars:Number(limit)})}),pending_id:item.id,action});}
+    try{
+      const preview=await call('recovery-preview',{batch_id:item.batch_id,...(action==='skip'?{}:{max_input_chars:Number(limit)})});
+      if(action==='skip'&&(item.batch_status==='done')!==Boolean(preview.deferred_revision))
+        throw new Error('待办状态已变化，请刷新后重新核对。');
+      setPreview({...preview,pending_id:item.id,action});
+    }
     catch(e){setError(e.message);}finally{setBusy(false);}
   }
   async function recover(){
@@ -132,9 +137,15 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
     try{
       const skip=preview.action==='skip';
       const result=await call(skip?'skip-batch':'rebatch',{batch_id:preview.batch_id,
+        ...(preview.deferred_revision?{deferred_revision:preview.deferred_revision}:{}),
         confirm:skip?'SKIP_PIPELINE_BATCH':'REBATCH_PIPELINE_BATCH',...(!skip?{max_input_chars:preview.max_input_chars}:{})});
       if(result.status!==(skip?'skipped_batch':'rebatched'))throw new Error('整理正在运行，请稍后再试。');
       setPreview(null);
+      if(skip&&preview.deferred_revision){
+        setDetail(null);setNotice(`已手动跳过本批 ${result.skipped_originals} 条原话，原话和已有 Event 保留。`);
+        const status=await call('status');accept(status);onChange?.(status);
+        return;
+      }
       await continueWork(skip?`已跳过这批 ${result.skipped_originals} 条原话的 Event 整理，原话保留。`:`已拆成 ${result.batches} 批，旧计划与模型结果保留。`);
     }catch(e){setError(e.message);}finally{setBusy(false);}
   }
@@ -187,7 +198,7 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
       </div>
       <p className="pending-material__meta">“查看”可读原话与最后输出，核对全部已处理后可单独结清。“继续”保留成功步骤。重新归线或切分会生成新方案，重新调用模型可能产生费用。</p>
       {preview?.pending_id===item.id&&<div className="pending-recovery" role="region" aria-label={preview.action==='skip'?'确认跳过这批材料':'拆分预览'}>
-        {preview.action==='skip'?<><h5>仅跳过这批材料的 Event 整理？</h5><p>共 {preview.originals} 条原话、{preview.original_chars?.toLocaleString()} 字符，将标记为手动跳过。原话和已有 Event 保留；这批原话不会再自动生成 Event。</p></>:<>
+        {preview.action==='skip'?<><h5>仅跳过这批材料的 Event 整理？</h5><p>共 {preview.originals} 条原话、{preview.original_chars?.toLocaleString()} 字符，将标记为手动跳过。原话和已有 Event 保留；这批原话不会再自动生成 Event。{preview.deferred_revision&&'确认后无法撤销，不会调用模型。'}</p></>:<>
           <label className="settings-field"><span>每批原话字符上限</span><input type="number" min="2000" max="100000" value={limit} onChange={event=>setLimit(event.target.value)}/></label>
           <button type="button" disabled={recoveryDisabled} onClick={()=>previewRecovery(item)} aria-label="更新拆分预览" title="更新拆分预览">预览</button><p>保留完整问答，拆成 {preview.batches} 批；其中 {preview.oversized_batches} 批仍超出目标。</p>
           {preview.batch_chars&&<p>各批原话字符数：{preview.batch_chars.map(value=>value.toLocaleString()).join('、')}。</p>}

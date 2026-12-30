@@ -25,6 +25,8 @@ Agent 交付的原话只在 `request.prompt` 中出现一次；`messages`、`com
 
 网页失败恢复使用 `POST /v1/pipeline/recovery-preview` 查看指定 `batch_id` 的数量、时间范围及可选 `max_input_chars` 下的拆分结果；此接口不修改批次或调用模型。`POST /v1/pipeline/skip-batch` 要求 `confirm: "SKIP_PIPELINE_BATCH"`；`POST /v1/pipeline/rebatch` 要求 `confirm: "REBATCH_PIPELINE_BATCH"` 与整数 `max_input_chars`（2000–100000）。只操作同一聊天最早的待处理批次，经现有 pipeline 锁执行；原话、旧请求和模型输出保留，不改已有 Event。重新分批不修改全局设置，使用完整问答并保留待回答的尾巴；成功后网页通过现有 `/v1/pipeline/next` 继续后台任务。
 
+已切分且全部暂缓的开放待办若显示「跳过」，请先用 `POST /v1/pipeline/recovery-preview` 提交 `batch_id`，核对原话数量，再向 `POST /v1/pipeline/skip-batch` 提交同一 `batch_id`、预览返回的 `deferred_revision` 和 `confirm: "SKIP_PIPELINE_BATCH"`。确认后无法撤销。服务会复核原话归属、归线历史、结算记录和其他未完成批次的依赖。成功后只刷新状态，保留原话和已有 Event，不启动下一批整理。
+
 对已处理却仍开放的单份待办，先读 `GET /v1/pipeline/pending/{pending_id}`。只有返回 `resolution` 时才可确认结清。请核对其中的 `settled`、`skipped`、`manual_skip` 原话数和 `event_ids`，再向 `POST /v1/pipeline/resolve-pending` 提交 `{"pending_id":17,"revision":"取自本次 resolution.revision","confirm":"RESOLVE_PROCESSED_PENDING"}`。服务会在事务内重新核对。成功只更新该待办，无需调用 `next`。未返回 `resolution` 时保留原记录。
 
 设置中的“自动摘要管理”集中提供执行方式、阶段模型、输入参数和 Agent 开关。新批次的候选旧 Event 固定先给 Curator 标题、正文和来源编号，不再提供“减小输入”开关；旧配置中保存的关闭值也按此处理。需要核对具体旧主张时，可返回 `{"context_request":{"event_id":"本轮候选编号","reason":"missing_prior_claim"}}`；也可使用现有 Track 补读。两种方式共用一次机会，按完整对话单元选取，最多六个、序列化三万字符；未提供的单元会在回执中列明，不能推断或视为 omit。旧正文不能当逐字原话引用。

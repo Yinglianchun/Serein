@@ -48,6 +48,13 @@ def reservation_clause(alias='r'):
     return " AND NOT EXISTS (SELECT 1 FROM pipeline_pending_materials pm, json_each(pm.source_ids_json) ps WHERE pm.status IN ('open','running') AND ps.value="+alias+".id)"
 
 
+def accepted_cut(conn,batch_id,data,ids):
+    needed=[index for index,component in enumerate(data.get('components',[]))
+            if set(ids).intersection(m['id'] for m in component['messages'])]
+    return bool(needed) and all(conn.execute("SELECT 1 FROM pipeline_jobs WHERE batch_id=? AND role IN (?,?) AND output_json IS NOT NULL AND json_extract(output_json,'$._host_curator_omission') IS NULL AND json_extract(output_json,'$.context_request') IS NULL",
+        (batch_id,f'event_curator:{index}',f'event_curator:{index}:context')).fetchone() for index in needed)
+
+
 def retain(conn, batch, data, source_ids, reason, *, publish_routes=True):
     """Retain the existing frozen batch/jobs, without copying model prompts."""
     from . import pipeline as p
@@ -60,10 +67,7 @@ def retain(conn, batch, data, source_ids, reason, *, publish_routes=True):
         else:
             from .pipeline_recovery import record_routes
             if publish_routes:record_routes(conn,batch['id'],routed['assignments'],preserve_existing=True)
-    needed=[index for index,component in enumerate(data.get('components',[]))
-            if set(ids).intersection(m['id'] for m in component['messages'])]
-    accepted=bool(needed) and all(conn.execute("SELECT 1 FROM pipeline_jobs WHERE batch_id=? AND role IN (?,?) AND output_json IS NOT NULL AND json_extract(output_json,'$._host_curator_omission') IS NULL AND json_extract(output_json,'$.context_request') IS NULL",
-        (batch['id'],f'event_curator:{index}',f'event_curator:{index}:context')).fetchone() for index in needed)
+    accepted=accepted_cut(conn,batch['id'],data,ids)
     kind='writing' if routed and accepted else 'routing' if routed else 'unrouted'
     conn.execute('''INSERT INTO pipeline_pending_materials(batch_id,scope,status,kind,source_ids_json,reason,updated_at)
         VALUES (?,?,'open',?,?,?,?) ON CONFLICT(batch_id) DO UPDATE SET status='open',kind=excluded.kind,
@@ -172,8 +176,25 @@ def resume_requires_replan(conn,row,data,ids):
                         (row['batch_id'],)).fetchone() is None
 
 
+def deferred_skip_candidate(conn,row,data,ids):
+    """Cheap list check. Preview and confirmation also check frozen inputs and dependencies."""
+    result=json.loads(row['result_json'] or '{}')
+    return (row['scope']==row['batch_scope'] and not json.loads(row['resolved_event_ids_json'])
+            and not data.get('isolated_groups') and not data.get('summary_upload_id')
+            and len(ids)==len(data['messages']) and all(type(i) is int for i in ids)
+            and result.get('status')=='processed' and result.get('batch_id')==row['batch_id']
+            and result.get('pending')==len(ids)+len(data.get('parked',[])) and result.get('deferred')==len(ids)
+            and len(set(ids))==len(ids) and not set(ids).intersection(m['id'] for m in data.get('parked',[]))
+            and result.get('events')==result.get('processed_originals')==result.get('skipped')==0
+            and result.get('retained_materials') is True
+            and (result.get('settlement') or {}).get('writer_stage','not_started')=='not_started'
+            and not conn.execute('SELECT 1 FROM raw_processing WHERE raw_id IN (SELECT value FROM json_each(?)) LIMIT 1',
+                                 (row['source_ids_json'],)).fetchone())
+
+
 def entries(conn, *, limit=100):
-    rows=conn.execute('''SELECT pm.*,b.input_json,b.status AS batch_status,
+    from .pipeline_recovery import RECOVERABLE
+    rows=conn.execute('''SELECT pm.*,b.input_json,b.result_json,b.scope AS batch_scope,b.status AS batch_status,
         json_extract(b.result_json,'$.settlement') AS settlement FROM pipeline_pending_materials pm
         JOIN pipeline_batches b ON b.id=pm.batch_id ORDER BY CASE WHEN pm.status IN ('open','running') THEN 0 ELSE 1 END,pm.id DESC LIMIT ?''',(limit,)).fetchall()
     result=[]
@@ -181,14 +202,15 @@ def entries(conn, *, limit=100):
         data=json.loads(row['input_json']);ids=json.loads(row['source_ids_json'])
         cards=data.get('routing_result',{}).get('tracks',data.get('tracks',[]))
         pending_ids=set(ids)
+        replan=resume_requires_replan(conn,row,data,pending_ids)
         source=[m for m in data.get('routing_messages',[]) if m['id'] in pending_ids]
         attempt=last_attempt(conn,row['batch_id'],data,compact=True)
         result.append({key:row[key] for key in ('id','batch_id','scope','status','kind','reason','updated_at')} |
             {'source_ids':ids,'originals':len(ids),'original_chars':sum(len(m['content']) for m in source),
              'locator':source_locator(source),'batch_status':row['batch_status'],
              'settlement':saved_settlement(conn,row,row['settlement']),
-             'resume_requires_replan':resume_requires_replan(conn,row,data,pending_ids),
-             'can_skip':row['batch_status'] in ('pending','paused_failure','retry_wait','routing_only','needs_repair','waiting_materials'),
+             'resume_requires_replan':replan,
+             'can_skip':row['batch_status'] in RECOVERABLE or (replan and deferred_skip_candidate(conn,row,data,ids)),
              'summary':'；'.join(str(c.get('subject',''))+': '+str(c.get('throughline','')) for c in cards)[:240],
              'last_attempt':dict(attempt) if attempt else None,
              'resolved_event_ids':json.loads(row['resolved_event_ids_json'])})
