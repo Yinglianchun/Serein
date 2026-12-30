@@ -2,6 +2,8 @@
 
 from urllib.parse import urlsplit
 
+JEV = {'endpoint': 'https://api.typesafe.ai/v1/systemone', 'model': 'jev-latest',
+       'api_key_env': 'SEREIN_CHOICE_KEY'}
 POOL_LIMIT = 20
 USE_MIN = .90
 OUTSIDE_MIN = .95

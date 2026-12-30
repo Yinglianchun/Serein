@@ -126,7 +126,10 @@ class ManualFallbackTests(unittest.TestCase):
                 text = tool('synthetic', **arguments)
                 self.assertEqual(run.call_count, expected)
                 self.assertEqual('Manual fallback:' in text, expected == 2)
-                self.assertEqual(run.call_args_list[0].kwargs['mode'], arguments.get('mode') or 'surface')
+                primary = run.call_args_list[0].kwargs
+                restricted = arguments.get('method') == 'semantic'
+                self.assertEqual(primary['mode'], arguments.get('mode') or ('lookup' if restricted else 'surface'))
+                self.assertEqual(primary.get('surface_only', False), restricted)
 
     def test_mcp_schema_exposes_simple_defaults(self):
         server, _ = self.tool()
@@ -278,8 +281,8 @@ class ManualFallbackTests(unittest.TestCase):
                 self.assertEqual(result['selected_refs'], [])
                 self.assertEqual(result['suppressed'][change+'_changed_before_read'], 1)
 
-    def test_surface_only_cannot_be_used_with_semantic_or_surface(self):
-        for options in ({'mode':'surface'}, {'mode':'lookup','method':'semantic'}):
+    def test_surface_only_is_reserved_for_manual_lookup(self):
+        for options in ({'mode':'surface'}, {'mode':'lookup','method':'semantic','user_utterance':True}):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, 'reserved'):
                 Recall(self.settings).run('q', surface_only=True, **options)
 

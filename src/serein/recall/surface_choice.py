@@ -14,9 +14,9 @@ USE_MIN = choice_reranker.USE_MIN
 
 
 def configured(engine, query):
-    config = engine.policy.choice_reranker
-    if not (query.user_utterance and engine.reranker and config):
+    if not (query.user_utterance and engine.reranker and engine.policy.choice_active):
         return None
+    config = engine.policy.choice_reranker or choice_reranker.JEV
     credential = os.environ.get(config['api_key_env'], '').strip()
     return (config, credential) if credential else None
 

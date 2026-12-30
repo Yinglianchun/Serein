@@ -21,7 +21,9 @@ embedding_concurrency = 1
 index_catch_up = false
 # Required when semantic recall is configured; generated using prepare-routes.
 # routing_file = "./.runtime/query-routes.json"
-# Optional automatic selection. Read docs/recall.md before enabling.
+# Optional Jev selection: set SEREIN_CHOICE_KEY on the server and opt in via Settings.
+# choice_enabled = false
+# For a compatible custom provider, see docs/recall.md. Configuring the table opts in.
 # This sends the current query and eligible memory excerpts to the configured endpoint.
 # [recall.choice_reranker]
 # endpoint = "https://provider.example/v1/systemone"

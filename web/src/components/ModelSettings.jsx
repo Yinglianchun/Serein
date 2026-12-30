@@ -1,4 +1,4 @@
-import { Copy } from "@phosphor-icons/react";
+import { Copy, Question } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { instanceSettings } from "../storage/instanceStore.js";
 import {UpstreamSettings} from "./UpstreamSettings.jsx";
@@ -129,6 +129,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
     || (contextTrimEnabled && Number(keepTurns) !== (config?.upstream.context_keep_turns ?? 20));
   const [trimStatus,setTrimStatus]=useState("");
   const [reuseExistingVectors, setReuseExistingVectors] = useState(false);
+  const choiceHelp=useRef(null);
   const [indexDraft,setIndexDraft]=useState({});
   const [cooldownDraft,setCooldownDraft]=useState({});
   const cooldownMode=cooldownDraft.cooldown_mode ?? config?.recall?.cooldown_mode ?? 'rounds';
@@ -423,6 +424,41 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
           onBlur={event=>saveNumber('recall','passage_min_chars',event.target,config.recall?.passage_min_chars??500,setPassageDraft)}/></label>
       <small>有效正文超过此字数才分段，汉字、字母和标点均按字符计。保存后应用于新写入或正文修改的记忆；已有分段保留，不自动全库重切。开启后可点“建立 / 补齐检索索引”一次性补齐旧记忆缺失的分段。</small>
       </details>
+      <div className="settings-toggle choice-setting">
+        <span>
+          <strong><label htmlFor="choice-enabled">{config.choice_provider?.custom?'自定义辅助判断':'Jev 辅助判断'}</label>
+            <button type="button" className="choice-help-button" aria-label="了解 Jev 辅助判断"
+              aria-haspopup="dialog" aria-controls="choice-help" onClick={()=>choiceHelp.current.showModal()}>
+              <Question size={20} aria-hidden="true"/>
+            </button>
+          </strong>
+          <small>开启后，自动召回会把当前消息和候选记忆片段发给{config.choice_provider?.custom?'已配置的服务':' TypeSafe AI'}，判断是否值得想起，最多选两篇。</small>
+          {config.choice_provider?.key_configured===false&&<small>服务端未配置密钥，当前沿用原有重排。</small>}
+        </span>
+        <input id="choice-enabled" type="checkbox" role="switch" disabled={working || savingCount>0}
+          checked={config.recall?.choice_enabled??false}
+          onChange={event=>saveConfiguration('recall','choice_enabled',event.target.checked)}/>
+      </div>
+      <dialog id="choice-help" className="choice-help" ref={choiceHelp} aria-labelledby="choice-title"
+        onClick={event=>{
+          if(event.target!==event.currentTarget)return;
+          const {left,right,top,bottom}=event.currentTarget.getBoundingClientRect();
+          if(event.clientX<left||event.clientX>right||event.clientY<top||event.clientY>bottom)event.currentTarget.close();
+        }}>
+        <h3 id="choice-title">{config.choice_provider?.custom?'自定义辅助判断':'接入 Jev'}</h3>
+        {config.choice_provider?.custom?
+          <p>当前使用自定义服务，费用和密钥以你的服务端配置为准。开启后仍使用该服务。</p>:
+          <ol>
+            <li><strong>获取密钥</strong>登录 TypeSafe AI，在 <a href="https://console.typesafe.ai/keys" target="_blank" rel="noopener noreferrer">API Keys ↗</a> 创建密钥。</li>
+            <li><strong>配置服务端</strong>把密钥填入环境变量 <code>SEREIN_CHOICE_KEY</code>，重启 Serein 服务。</li>
+            <li><strong>开启辅助判断</strong>配置好向量检索和重排后，打开「Jev 辅助判断」。请求失败或超时时，仍用原有重排。</li>
+          </ol>}
+        <p>如果已有 5 美元免费额度，个人日常使用通常够用。按每次输入 1 万个 token 估算，约可用 1.19 万次。新账号目前不赠送额度。<a href="https://typesafe.ai/pricing" target="_blank" rel="noopener noreferrer">查看 Jev 价格 ↗</a></p>
+        <footer>
+          <button type="button" onClick={()=>choiceHelp.current.close()}>关闭</button>
+          <a href="https://typesafe.ai/" target="_blank" rel="noopener noreferrer">打开 Jev 官网 ↗</a>
+        </footer>
+      </dialog>
       <details className="settings-menu"><summary>自动召回冷却</summary>
         <label className="settings-field">冷却方式<select value={cooldownMode}
           onChange={event=>saveConfiguration('recall','cooldown_mode',event.target.value)}>
@@ -526,6 +562,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       <p className="model-connection-help">回看开启时，切分先读旧 Event 正文，需要时再补读原话。</p>
       <label className="settings-toggle"><span><strong>回看旧 Event</strong><small>默认开启。关闭后不加载旧 Event 及其来源候选，新原话只生成新 Event，不续写或合并旧 Event。归线仍可回看 Track，普通聊天的记忆召回不变；保存后用于新批次。</small></span><input type="checkbox" role="switch" checked={config.pipeline.event_history_enabled??true} onChange={event=>pipelineOption('event_history_enabled',event.target.checked)}/></label>
       {[
+        ['short_card_enabled','短摘要与精选原话','只用于新建 Event。用几句话写下经过，按原文附上有辨识度的片段。完整原话照常保留。'],
         ['file_continuation_enabled','同一文件跨批续写','“仅整理此文件”时，允许接着上一批的同一件事写。只看本文件的同一会话，需开启“回看旧 Event”。'],
         ['joint_review_enabled','跨线联合审阅','有明确桥接时，让 Curator 一次核对相连的少量 Track；合并 Event 仍须逐字证据。'],
         ['material_review_enabled','逐条材料取舍','让 Curator 标明每条 owned 原话的写作用途，再传给 Writer；来源绑定仍完整保留。'],

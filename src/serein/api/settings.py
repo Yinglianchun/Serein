@@ -244,6 +244,7 @@ class PipelinePatch(BaseModel):
     # True, matching the public edition's standard reduced-input behavior.
     curator_summary_first: bool | None = Field(default=None,strict=True)
     event_history_enabled: bool | None = Field(default=None,strict=True)
+    short_card_enabled: bool | None = Field(default=None,strict=True)
     file_continuation_enabled: bool | None = Field(default=None,strict=True)
 
 
@@ -253,6 +254,7 @@ class RecallPatch(BaseModel):
     body_candidate_threshold: float | None = Field(default=None, ge=0, le=1, strict=True)
     cue_candidate_threshold: float | None = Field(default=None, ge=0, le=1, strict=True)
     direct_pool_limit: int | None = Field(default=None, ge=6, le=100, strict=True)
+    choice_enabled: bool | None = Field(default=None, strict=True)
     passages_enabled: bool | None = Field(default=None, strict=True)
     passage_min_chars: int | None = Field(default=None, ge=1, le=100000, strict=True)
     embedding_batch_size: int | None = Field(default=None, ge=1, le=64, strict=True)
@@ -264,7 +266,7 @@ class RecallPatch(BaseModel):
     cooldown_hours: int | None = Field(default=None, ge=1, le=10000, strict=True)
 
     @field_validator('direct_threshold', 'body_candidate_threshold', 'cue_candidate_threshold',
-                     'direct_pool_limit', 'passages_enabled', 'passage_min_chars',
+                     'direct_pool_limit', 'choice_enabled', 'passages_enabled', 'passage_min_chars',
                      'embedding_batch_size', 'embedding_concurrency', 'embedding_min_interval_ms', 'index_catch_up',
                      'cooldown_mode', 'cooldown_rounds', 'cooldown_hours', mode='before')
     @classmethod
@@ -459,11 +461,17 @@ def routes(settings, auth):
         from ..configured_models import recall_settings
         from ..recall.policy import RecallPolicy
         policy=RecallPolicy.from_config(recall_settings(settings))
-        return {**read_settings(settings.database, public=True), 'recall':{key:getattr(policy,key) for key in
+        from ..adapters.choice_reranker import JEV
+        import os
+        provider = policy.choice_reranker or JEV
+        return {**read_settings(settings.database, public=True),
+                'choice_provider': {'custom': provider != JEV,
+                                    'key_configured': bool(os.environ.get(provider['api_key_env'], '').strip())},
+                'recall':{'choice_enabled': policy.choice_active, **{key:getattr(policy,key) for key in
                 ('direct_threshold','body_candidate_threshold','cue_candidate_threshold',
                  'direct_pool_limit','passages_enabled','passage_min_chars',
                  'embedding_batch_size','embedding_concurrency','embedding_min_interval_ms','index_catch_up',
-                 'cooldown_mode','cooldown_rounds','cooldown_hours')},
+                 'cooldown_mode','cooldown_rounds','cooldown_hours')}},
                 'memory_ready': status['ready'], 'memory_status':status,
                 'index_status':index_status(settings.database)}
 

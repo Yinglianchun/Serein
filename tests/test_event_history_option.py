@@ -103,3 +103,33 @@ def test_explicit_rebuild_applies_current_event_history_choice_without_mutating_
     assert old == batch['input_json']
     assert fresh['input_policy']['event_history_enabled'] is False
     assert read_settings(settings.database)['pipeline']['curator_summary_first'] is True
+
+
+def test_short_card_binds_quotes_to_originals_in_order_and_keeps_all_sources(settings):
+    client=client_for(settings)
+    assert client.get('/v1/settings').json()['pipeline']['short_card_enabled'] is False
+    assert client.patch('/v1/settings',json={'pipeline':{'short_card_enabled':'yes'}}).status_code==422
+    state=client.patch('/v1/settings',json={'pipeline':{'short_card_enabled':True}}).json()
+    seed(settings,count=1,size=30)
+    async def runner(role,request):
+        output=short_output(role,request)
+        if role=='event_writer':
+            assert request['short_card'] and 'quotes' in request['rules']
+            output['quotes']=[{'source_message_id':2,'quote':'1111'},{'source_message_id':1,'quote':'000'}]
+        return output
+    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=runner))
+    assert result['events']==1
+    with Store(settings.database,read_only=True) as store:
+        body=store.conn.execute("SELECT body FROM fact_events WHERE status='active'").fetchone()[0]
+        assert body.endswith(state['identity']['user_name']+'　000\n\n'+state['identity']['ai_name']+'　1111')
+        assert store.conn.execute('SELECT count(*) FROM fact_event_sources').fetchone()[0]==2
+
+
+@pytest.mark.parametrize('source,quote',[(3,'apple'),(True,'apple'),(1,'pear'),(1,'discard'),(1,'apple discard'),(1,'second dis'),(2,'apple')])
+def test_short_card_rejects_foreign_invented_and_omitted_quotes(source,quote):
+    request={'identity':{'user_name':'User','ai_name':'AI'},
+             'messages':[{'id':i,'content':'apple discard second discard','role':'user','created_at':'today'} for i in [1,2]],
+             'event':{'source_materials':[{'source_message_id':1,'use':'mixed','omit_quotes':['discard']},
+                                          {'source_message_id':2,'use':'omit'}]}}
+    with pytest.raises(ValueError):
+        p.latest.short_card_body(request,{'event_draft':'summary','quotes':[{'source_message_id':source,'quote':quote}]})

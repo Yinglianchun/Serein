@@ -69,14 +69,14 @@ def test_named_scope_needs_no_magic_recall_phrase(scoped_recall, query):
 
 
 @pytest.mark.parametrize('query', ['还记得望春湖和北岸公园吗？', '望春湖和北岸公园的地址在哪？', '野餐地的地址在哪？'])
-def test_multiple_or_ambiguous_scopes_fall_back_to_global_candidates(scoped_recall, query):
+def test_multiple_or_ambiguous_scopes_search_only_related_volumes(scoped_recall, query):
     engine, _, ranked = scoped_recall
     result = engine.run(query, method='semantic', min_cosine=.5, user_utterance=True)
     scope = result['candidate_retrieval']['entity_scope']
-    assert scope['status'] == 'global_recall'
-    assert scope['scope_anchor'] is None
-    assert scope['scope_fallback'] == 'ambiguous_scope_global_event_scene'
-    assert scope['candidate_arc_keys'] == ['place:lake', 'place:park']
+    assert scope['status'] in ('scoped_recall', 'scope_only')
+    assert scope['scope_anchor']['source_kind'] == 'entity_volumes'
+    assert not scope.get('scope_fallback')
+    assert scope['arc_keys'] == ['place:lake', 'place:park']
     assert not result['pre_candidate_gate']['applied']
     assert not result['surface_reranker_gate']['applied']
     assert {row['ref'] for row in ranked[0][1]} == {'scene:assistant_birthday', 'scene:user_birthday'}

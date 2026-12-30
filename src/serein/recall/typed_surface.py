@@ -454,7 +454,7 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
         upstream.passage_candidate_shadow_enabled=True
         upstream._passage_candidate_shadow_catalog=snapshot.catalog
         choice = surface_choice.configured(engine, query)
-        custom_scope = bool(choice) or engine.policy.tagged_entities_only
+        custom_scope = query.user_utterance or engine.policy.tagged_entities_only
         titles = {}
         members = scope_members(search.reader, titles) if custom_scope else scope_members(search.reader)
         upstream._passage_candidate_shadow_arc_members = members
@@ -471,7 +471,7 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
         if custom_scope:
             tags = entities.current_matches(snapshot, query)
             scope, implicit = surface_choice.resolve_scope(entity_index, query, members, titles, tags,
-                                                           engine.policy.tagged_entities_only, bool(choice))
+                                                           engine.policy.tagged_entities_only, query.user_utterance)
             found = upstream.collect_signals(query.text, embedding['embedding'], entity_scope=scope)
         else:
             found = upstream.collect_signals(query.text, embedding['embedding'])
@@ -481,7 +481,7 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
         if found.get('status')=='not_retrieved':
             ranked=[];all_entity_matches=[];rows=[];entry_counts=Counter()
         else:
-            if implicit is not None:
+            if choice and implicit is not None:
                 # Split a single freshness ranking. Only a choice request can nominate outside probes.
                 global_rows = mixed_candidates(snapshot, {}, members, query)
                 ranked, extra = surface_choice.partition(global_rows, implicit, snapshot)

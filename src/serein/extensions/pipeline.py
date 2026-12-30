@@ -1048,6 +1048,9 @@ def request_for(database,batch,role,**fields):
             full_rewrite=event['action'] in ('rewrite','merge')
             messages,reading=writer_reading_messages(event,component,context_read=bool(fields.get('context_read')))
             request['messages']=messages
+            if event['action']=='create' and config['policy'].get('short_card_enabled'):
+                request['short_card']=True
+                request['rules']=latest._identity_text(latest.SHORT_CARD_RULES)
             request['writer_previous_body_only']=3
             request['writer_mode']='append' if append_only else 'rewrite' if full_rewrite else 'create'
             prompt=latest.build_event_writer_prompt(data['day'],'',messages,context_messages=reading,
@@ -1200,6 +1203,8 @@ def validate(request,output):
                     transcriptions.setdefault(item['source_message_id'],[]).append(str(item.get('text') or ''))
             owned=[{**item,'evidence_texts':transcriptions.get(item.get('id'),[])}
                    for item in request.get('messages') or []]
+            if request.get('short_card') and output.get('evidence_sufficient'):
+                latest.short_card_body(request,output)
             errors=latest.validate_event_writer_result(output,owned)
             if errors:raise ValueError('; '.join(errors))
 
@@ -2152,6 +2157,8 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
                     request=request_for(database,batch,'event_writer',messages=owned,event=event,component=reading,context_read=True)
                     written=await job(database,batch,request,f'event_writer:{index}:{ordinal}:context',runner)
                 written={key:value for key,value in written.items() if key not in ('result_or_unfinished','no_new_sources')}
+                if request.get('short_card') and written.get('evidence_sufficient'):
+                    written['event_draft']=latest.short_card_body(request,written)
                 if request.get('no_new_sources'):written['no_new_sources']=True
                 written['curator_image_transcriptions']=request.get('curator_image_transcriptions',[])
                 event_results.append((event,written))

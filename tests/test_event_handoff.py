@@ -95,7 +95,7 @@ def test_three_stage_image_chain_preserves_bytes_transcription_and_raw_sources(s
          'metadata':{'attachments':[{'kind':'image','url':PNG}]}},
         {'source_event_id':'reply','session_id':'one','role':'assistant','text':'Agreed','created_at':'2025-01-01T00:01:00Z'}],source='synthetic')
     save_settings(settings.database,{'models':[{'id':'local','model':'synthetic','base_url':'http://127.0.0.1:9/v1'}],
-        'assignments':{role:'local' for role in p.ROLES},'pipeline':{'execution_mode':mode}})
+        'assignments':{role:'local' for role in (*p.ROLES,'image_transcription')},'pipeline':{'execution_mode':mode}})
     seen=[];sha=hashlib.sha256(base64.b64decode(PNG.split(',')[1])).hexdigest()
     def check(request):
         role=request['role'];seen.append(request['execution']['task'])

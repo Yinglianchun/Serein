@@ -139,11 +139,12 @@ def create_server(app: Application, *, private=False, http=False):
                       intent: Literal["direct", "latest", "progress", "timeline", "narrative", "exact"] = "direct",
                       exclude_ids: list[str] | None = None, use_passages: bool | None = None,
                       fallback: bool = True) -> str:
-        """Recall with separate Event/Scene rules. Omit method (or pass null) to follow the current effective embedding configuration on every call: semantic when configured, lexical otherwise, with cosine cutoff 0.5. With default mode/method and direct intent, an empty result or published route skip tries one labelled lexical lookup, restricted to currently surface-eligible memories. Set fallback=false, or explicitly choose mode/method, to disable this retry. Errors never trigger fallback. Explicit surface keeps lexical/cue matches as candidates unless named by full title; explicit lookup permits intentional browsing. Direct semantic lookup may reorder eligible matches with the configured reranker without applying automatic score thresholds. Narrative/quote intent redirects to dedicated reads."""
+        """Recall with separate Event/Scene rules. Omit method (or pass null) to follow the current effective embedding configuration on every call: semantic when configured, lexical otherwise, with cosine cutoff 0.5. With mode omitted, direct semantic search bypasses the automatic chat router and only returns surface-eligible memories. With default mode/method and direct intent, an empty result tries one labelled lexical lookup with the same visibility. Set fallback=false, or explicitly choose mode/method, to disable this retry. Errors never trigger fallback. Explicit surface keeps lexical/cue matches as candidates unless named by full title; explicit lookup permits intentional browsing. Direct semantic lookup may reorder eligible matches with the configured reranker without applying automatic score thresholds. Narrative/quote intent redirects to dedicated reads."""
         if method in (None, "semantic") and min_cosine is None:
             min_cosine = .5
         result = services.recall(query, mode=mode or "surface", limit=limit, with_evidence=True, method=method, min_cosine=min_cosine,
                                  topic=topic, intent=intent, exclude_ids=exclude_ids or [], use_passages=use_passages,
+                                 manual_direct=mode is None and intent == "direct",
                                  manual_fallback=fallback and mode is None and method is None and intent == "direct")
         return recall_text(result, with_evidence=with_evidence)
 

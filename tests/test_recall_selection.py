@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 import httpx
 import pytest
 
+from serein.adapters.embedding import EmbeddingClient
 from serein.adapters.reranker import RerankerClient, RerankerProviderError
 from serein.api.http import create_app
 from serein.config import Settings, load_settings
@@ -42,13 +43,9 @@ def models(monkeypatch, tmp_path):
     state = SimpleNamespace(embedded=[], calls=[], requests=[], first='M2', second='NONE', use={},
                             task=.1, complement=.8, fail=False, route='recall', fallback=None)
 
-    class Embed:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def query(self, text, **kwargs):
-            state.embedded.append(text)
-            return dict(query=text, profile=profile, embedding=[1, 0])
+    def embed(self, text, **kwargs):
+        state.embedded.append(text)
+        return dict(query=text, profile=profile, embedding=[1, 0])
 
     def standard(self, query, documents, **kwargs):
         state.calls.append(documents)
@@ -101,7 +98,9 @@ def models(monkeypatch, tmp_path):
 
     monkeypatch.setenv('TEST_CHOICE_KEY', 'synthetic-credential')
     monkeypatch.setattr('serein.lifecycle.lifespan', no_workers)
-    monkeypatch.setattr('serein.adapters.embedding.EmbeddingClient', Embed)
+    # Modules imported by the host can retain class references after teardown.
+    monkeypatch.setattr(EmbeddingClient, '__init__', lambda self, *args, **kwargs: None)
+    monkeypatch.setattr(EmbeddingClient, 'query', embed)
     monkeypatch.setattr('serein.recall.routing.route_query', lambda *a, **kw: {'route': 'test', 'action': state.route})
     monkeypatch.setattr(RerankerClient, '__call__', standard)
     monkeypatch.setattr(httpx, 'post', choice)
@@ -142,8 +141,8 @@ def test_http_mcp_lookup_is_bounded_and_separate_from_automatic_selection(models
         mcp(client, mode='lookup', intent='timeline')
         mcp(client, mode='lookup', exclude_ids=['event:a'])
         assert not models.calls and not models.requests
-        # The public default keeps its original surface + manual fallback semantics.
-        assert 'Manual fallback' in mcp(client)
+        # Implicit direct MCP search is visibility-restricted even with a weak rerank score.
+        assert '[typed_memory ref=scene:b]' in mcp(client)
         assert not models.requests
 
 
@@ -300,6 +299,22 @@ def volumes(store):
                                (arc, name))
 
 
+@pytest.mark.parametrize('strict', [False, True])
+def test_multivolume_is_default_without_choice_or_outside_probes(models, strict):
+    from serein.configured_models import effective_settings
+    rows = [(k, 'scene', .99-i*.01, {}) for i, k in enumerate(['n1', 'n2', 's1', 's2', 'x1'])]
+    settings = models.make(rows, prepare=volumes, tagged_entities_only=strict, choice_reranker=None)
+    with host(settings) as client:
+        assert 'multi_arc_enabled' not in client.get('/v1/settings').json()['recall']
+        effective = effective_settings(settings)
+        result = auto(effective)
+        assert result['candidate_retrieval']['entity_scope']['arc_keys'] == ['north','south']
+        assert {d['ref'] for d in models.calls[-1]} == {'scene:n1','scene:n2','scene:s1','scene:s2'}
+        auto(effective, 'harbor north coast')
+        assert {d['ref'] for d in models.calls[-1]} == {'scene:n1','scene:n2'}
+        assert not models.requests
+
+
 def test_multivolume_and_outside_probes_do_not_bypass_scope(models):
     rows = [(k, 'scene', .99-i*.01, {}) for i, k in enumerate(['n1', 'n2', 's1', 's2', 'x1', 'x2', 'x3'])]
     settings = models.make(rows, prepare=volumes, tagged_entities_only=True)
@@ -430,3 +445,64 @@ def test_confident_personal_context_can_replace_a_project_without_adding_a_secon
             'rateM1': {'probabilities': {'USE': .98}}, 'rateM2': {'probabilities': {'USE': .97}}}})
     monkeypatch.setattr(httpx, 'post', personal)
     assert auto(settings)['selected_refs'] == ['scene:b']
+
+def test_manual_mcp_skips_chat_classifier_but_keeps_visibility(models):
+    settings = models.make([('a','event',.96,{}), ('b','scene',.89,{}),
+                            ('old','scene',.99,{'lifecycle':'archived'}),
+                            ('off','scene',.97,{'manual_surface':False}),
+                            ('private','event',.96,{'metadata':{'domain':'masked'}})],
+                           domain_rules={'event':{'masked':'excluded'}})
+    models.route = 'skip'
+    question = '帮我查一下上次讨论的相册导出按钮的位置。'
+    with host(settings) as client:
+        for arguments in ({}, {'fallback':False}, {'method':'semantic'}):
+            result = mcp(client, query=question, exclude_ids=['event:a'], **arguments)
+            assert '[typed_memory ref=scene:b]' in result and 'Manual fallback' not in result
+            assert all(ref not in result for ref in ('scene:off','scene:old','event:private','event:a'))
+        assert 'scene:b' not in mcp(client, query=question, mode='surface')
+        assert 'scene:off' in mcp(client, query=question, mode='lookup')
+        assert auto(settings, query=question)['status'] == 'skipped'
+        assert not models.requests
+
+
+def test_choice_web_setting_controls_actual_provider_without_echoing_key(models, monkeypatch):
+    from serein.configured_models import effective_settings
+    from serein.adapters.choice_reranker import JEV
+    monkeypatch.setenv('SEREIN_CHOICE_KEY', 'private-synthetic-key')
+    settings = models.make(choice_reranker=None)
+    with host(settings) as client:
+        initial = client.get('/v1/settings').json()
+        assert initial['recall']['choice_enabled'] is False
+        assert initial['choice_provider'] == {'key_configured':True, 'custom':False}
+        assert 'private-synthetic-key' not in str(initial)
+        for invalid in ('true', 1, None):
+            assert client.patch('/v1/settings',json={'recall':{'choice_enabled':invalid}}).status_code == 422
+        for enabled in (True, False):
+            response = client.patch('/v1/settings',json={'recall':{'choice_enabled':enabled}})
+            assert response.status_code == 200 and response.json()['recall']['choice_enabled'] == enabled
+            assert 'private-synthetic-key' not in response.text
+            models.requests.clear()
+            def post(url, **kwargs):
+                assert url == JEV['endpoint']
+                assert kwargs['headers']['Authorization'] == 'Bearer private-synthetic-key'
+                models.requests.append(kwargs['json'])
+                raise httpx.ReadTimeout('synthetic timeout')
+            monkeypatch.setattr(httpx,'post',post)
+            result = auto(effective_settings(settings))
+            assert result['selected_refs']
+            assert len(models.requests) == int(enabled)
+        assert client.get('/v1/settings').json()['recall']['choice_enabled'] is False
+
+
+def test_custom_provider_can_be_disabled_without_erasing_toml(models):
+    from serein.configured_models import effective_settings
+    settings = models.make()
+    with host(settings) as client:
+        assert client.get('/v1/settings').json()['recall']['choice_enabled']
+        for enabled in (False, True):
+            assert client.patch('/v1/settings',json={'recall':{'choice_enabled':enabled}}).is_success
+            models.requests.clear()
+            effective = effective_settings(settings)
+            assert effective.recall['choice_reranker'] == CHOICE
+            auto(effective)
+            assert len(models.requests) == int(enabled)

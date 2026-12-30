@@ -58,7 +58,7 @@ class Services:
         with Search(self._settings.database, self._settings.index) as search:
             return search.search(query, **options)
 
-    def recall(self, query, *, threshold_override=None, manual_fallback=False, **options):
+    def recall(self, query, *, threshold_override=None, manual_fallback=False, manual_direct=False, **options):
         from .configured_models import effective_settings
         from dataclasses import replace
         settings = effective_settings(self._settings)
@@ -70,7 +70,11 @@ class Services:
         if threshold_override is not None:
             settings = replace(settings, recall={**settings.recall, 'direct_threshold':threshold_override})
         engine = Recall(settings)
-        result = engine.run(query, **options)
+        # An intentional MCP search must not be classified as automatic chat.
+        primary = options
+        if manual_direct and options.get("method") == "semantic" and options.get("intent", "direct") == "direct":
+            primary = {**options, "mode": "lookup", "surface_only": True}
+        result = engine.run(query, **primary)
         if manual_fallback:
             from .recall.manual import fallback_lookup
             result = fallback_lookup(engine, query, result, options)

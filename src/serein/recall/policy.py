@@ -27,6 +27,12 @@ class RecallPolicy:
     rerank_lookup: bool = False
     tagged_entities_only: bool = False
     choice_reranker: dict | None = None
+    choice_enabled: bool | None = None
+
+    @property
+    def choice_active(self):
+        # A manually supplied TOML provider was already an explicit opt-in.
+        return self.choice_reranker is not None if self.choice_enabled is None else self.choice_enabled
 
     @classmethod
     def from_config(cls, raw):
@@ -36,6 +42,8 @@ class RecallPolicy:
         policy = cls(**raw)
         if type(policy.rerank_lookup) is not bool or type(policy.tagged_entities_only) is not bool:
             raise ValueError("rerank_lookup and tagged_entities_only must be boolean")
+        if "choice_enabled" in raw and type(policy.choice_enabled) is not bool:
+            raise ValueError("choice_enabled must be boolean")
         if policy.choice_reranker is not None:
             from ..adapters.choice_reranker import validate
             validate(policy.choice_reranker)

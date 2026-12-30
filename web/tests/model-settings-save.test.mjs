@@ -50,7 +50,7 @@ async function withModelSettings(run,initial={}) {
       const body=JSON.parse(options.body);saves.push(body);
       assert.equal(body.expected_version,state.settings_version);
       // Reproduce an older server that returns fields it cannot accept in PATCH.
-      for(const key of Object.keys(body.pipeline||{}))assert(['execution_mode','max_prompt_chars','timeout_seconds','event_history_enabled','file_continuation_enabled'].includes(key));
+      for(const key of Object.keys(body.pipeline||{}))assert(['execution_mode','max_prompt_chars','timeout_seconds','event_history_enabled','file_continuation_enabled','short_card_enabled'].includes(key));
       if(rejectNext){rejectNext=false;return {ok:false,status:409,json:async()=>({detail:'synthetic save conflict'})};}
       const next={...state,...body,assignments:{...state.assignments,...body.assignments},pipeline:{...state.pipeline,...body.pipeline}};
       const known=new Set([...next.models,...next.upstreams.flatMap(item=>item.models)].map(item=>item.id));
@@ -200,6 +200,10 @@ test('catalog saves tolerate incompatible pipeline fields and preserve pending c
     await app.act(async()=>{field('同一文件跨批续写').click();});
     await click('保存自动摘要设置');
     assert.deepEqual(saves.at(-1).pipeline,{file_continuation_enabled:true});
+    assert.equal(field('短摘要与精选原话').checked,false);
+    await app.act(async()=>{field('短摘要与精选原话').click();});
+    await click('保存自动摘要设置');
+    assert.deepEqual(saves.at(-1).pipeline,{short_card_enabled:true});
   });
 });
 
@@ -381,4 +385,31 @@ test('per-model effort conversion saves through the model form and retains the r
     assert.equal(field(label).value,'off');
   },{upstreams:[{id:'u',name:'Synthetic',base_url:'https://synthetic.invalid/v1',protocol:'anthropic',
     models:[{id:'a',upstream_model:'opaque-a'},{id:'b',upstream_model:'opaque-b'}]}]});
+});
+
+test('Jev help is separate from the opt-in switch and never sends credentials',async()=>{
+  await withModelSettings(async({app,click,saves,state})=>{
+    await app.act(async()=>app.setPage('configuration'));
+    const toggle=document.querySelector('#choice-enabled');
+    const help=document.querySelector('#choice-help');
+    assert.equal(toggle.checked,false);
+    assert.equal(help.tagName,'DIALOG');
+    help.showModal=()=>{help.open=true;};
+    help.close=()=>{help.open=false;};
+    assert.equal(help.open,false);
+    await click('了解 Jev 辅助判断');
+    assert.equal(help.open,true);
+    assert.equal(help.querySelector('footer a').href,'https://typesafe.ai/');
+    assert.equal(help.querySelectorAll('li').length,3);
+    assert.match(help.textContent,/5 美元免费额度/);
+    await app.act(async()=>help.querySelector('footer button').click());
+    assert.equal(help.open,false);
+    assert.equal(saves.length,0);
+    await app.act(async()=>toggle.click());
+    assert.equal(toggle.checked,true);
+    await app.act(async()=>toggle.click());
+    assert.equal(state.recall.choice_enabled,false);
+    assert.equal(document.querySelector('[aria-label="多卷召回"]'),null);
+    assert.deepEqual(saves,[{expected_version:4,recall:{choice_enabled:true}},{expected_version:5,recall:{choice_enabled:false}}]);
+  });
 });

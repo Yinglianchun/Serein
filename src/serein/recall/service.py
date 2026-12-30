@@ -76,10 +76,10 @@ class Recall:
             raise ValueError("Invalid recall method or limit")
         from .lifecycle import reconcile_deleted
         reconcile_deleted(self.settings)
-        if surface_only and (mode != "lookup" or method != "lexical"):
-            raise ValueError("surface_only is reserved for lexical lookup")
+        if surface_only and (mode != "lookup" or user_utterance):
+            raise ValueError("surface_only is reserved for manual lookup")
         query = Query(text, topic, intent, mode, tuple(exclude_ids), tuple(delivered_ids), user_utterance)
-        # Manual fallback relaxes evidence admission, never visibility. Discovery
+        # Manual search relaxes evidence admission, never visibility. Discovery
         # and final reads retain the same lifecycle/access surface restrictions.
         discovery_query = replace(query, mode="surface") if surface_only else query
         visibility_mode = "surface" if surface_only else mode
@@ -110,13 +110,15 @@ class Recall:
                     embedded=client.query(text,client=transport)
             options = {"query_embedding": embedded, "min_cosine": min_cosine}
         gate, decision = None, None
-        if method == "semantic" and mode == "surface" and intent == "direct" and self.policy.routing_file:
-            from .routing import route_query
-            from .surface_gate import load_gate
+        routed = method == "semantic" and intent == "direct" and self.policy.routing_file
+        if routed and (mode == "surface" or surface_only):
             from ..compat.publication import recall_policy_data
             published,domains=recall_policy_data(self.settings)
             if domains is not None:
                 self.policy=replace(self.policy,domains={**self.policy.domains,**domains})
+        if routed and mode == "surface":
+            from .routing import route_query
+            from .surface_gate import load_gate
             decision = route_query(self.policy.routing_file, options["query_embedding"],data=published)
             from ..deployment import identity
             names = identity(self.settings.database)
