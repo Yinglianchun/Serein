@@ -376,6 +376,37 @@ def test_route_only_explicit_rebuild_preserves_watermark_and_old_jobs(settings,m
         assert store.conn.execute('SELECT count(*) FROM raw_events').fetchone()[0]==14
 
 
+def test_replanned_route_only_pending_owns_its_originals_and_settles(settings,monkeypatch):
+    from serein.extensions import pipeline_pending as pending
+    seed(settings)
+    api(settings,monkeypatch,lambda r:output_for(r['role'],r))
+    asyncio.run(p.flush_routes(settings.database))
+    with Store(settings.database) as store:
+        store.conn.execute('DELETE FROM pipeline_routes WHERE raw_id IN (3,4)')
+        store.conn.execute('DELETE FROM pipeline_route_provenance WHERE raw_id IN (3,4)')
+        card=json.loads(store.conn.execute('SELECT card_json FROM pipeline_tracks').fetchone()[0])
+        card['throughline']='Moved past the gap'
+        store.conn.execute('UPDATE pipeline_tracks SET card_json=?',(encode(card),))
+    asyncio.run(p.flush_routes(settings.database))
+    p.initialize(settings.database)
+    with Store(settings.database,read_only=True) as store:
+        item,=[row for row in pending.entries(store.conn) if row['kind']=='unrouted']
+        frozen=json.loads(store.conn.execute('SELECT input_json FROM pipeline_batches WHERE id=?',(item['batch_id'],)).fetchone()[0])
+    assert item['batch_id'].startswith('route:') and 'messages' not in frozen
+    originals=frozen['routing_messages']
+
+    replacement=pending.resume(settings.database,item['id'],replan=True)['batch_id']
+
+    assert replacement.startswith('pipeline:')
+    with Store(settings.database,read_only=True) as store:
+        data=json.loads(store.conn.execute('SELECT input_json FROM pipeline_batches WHERE id=?',(replacement,)).fetchone()[0])
+    assert data['messages']==originals and data['parked']==[]
+    assert asyncio.run(p.advance(settings.database,include_recent=True))['status']=='processed'
+    with Store(settings.database,read_only=True) as store:
+        assert {row[0] for row in store.conn.execute('SELECT raw_id FROM raw_processing')}=={m['id'] for m in originals}
+        assert store.conn.execute('SELECT status FROM pipeline_pending_materials WHERE id=?',(item['id'],)).fetchone()[0]=='resolved'
+
+
 def test_upgrade_cannot_charge_or_reset_backoff_budget(settings,monkeypatch):
     seed(settings)
     def broken(r):raise OSError('synthetic failure')

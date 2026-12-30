@@ -891,6 +891,11 @@ def _rebuild(database, batch_id, *, recovery_action=None, max_input_chars=None, 
         if resume_pending_id is not None:
             fresh.update(resume_pending_id=resume_pending_id,pending_previous_batch_id=batch_id)
         route_only=batch_id.startswith('route:') and not recovery_action and resume_pending_id is None
+        if not route_only:
+            # Route-only input has no ownership keys. A replacement that can
+            # settle owns every original verified above.
+            fresh.setdefault('messages', deepcopy(routing))
+            fresh.setdefault('parked', [])
         replacement = ('route:' if route_only else 'pipeline:')+digest(encode([batch_id, uuid4().hex]))
         audit = {'status': 'superseded_repair', 'replacement_batch_id': replacement,
                  'confirmed_at': now(), 'previous_result': previous_result,
