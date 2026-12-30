@@ -99,6 +99,10 @@ def recall_text(result: dict[str, Any], *, with_evidence: bool) -> str:
     if fallback:
         notices.extend(("Manual fallback: lexical lookup (surface-eligible memories only).",
                         f"primary_status: {fallback['primary_status']}"))
+        if result.get("lexical_match") == "bigram_overlap":
+            notices.append("Chinese keyword fallback: check the matched text against the full question.")
+        elif result.get("lexical_match") == "character":
+            notices.append("Single-character match in the title or body.")
         if fallback.get("primary_reason"):
             notices.append(f"primary_reason: {fallback['primary_reason']}")
         notices.append("These are lookup matches, not automatic relevance approval or an injection record.")

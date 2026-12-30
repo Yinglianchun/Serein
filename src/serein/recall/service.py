@@ -193,6 +193,11 @@ class Recall:
             for kind in ("event", "scene"):
                 if position < len(admitted[kind]):
                     merged.append(admitted[kind][position])
+        if not merged and surface_only and method == "lexical" and intent == "direct":
+            from .manual import chinese_matches
+            merged = chinese_matches(self.settings, query, self.policy, rejected, limit)
+            if merged:
+                result["lexical_match"] = merged[0]["method"]
         if (self.policy.rerank_lookup and mode == "lookup" and method == "semantic"
                 and intent == "direct" and self.reranker and len(merged) > 1):
             _rerank_lookup(self.reranker, text, merged, self.policy.direct_pool_limit, result)

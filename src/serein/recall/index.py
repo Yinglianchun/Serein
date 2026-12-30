@@ -206,6 +206,20 @@ class Search:
         self.conn.close()
         self.reader.store.close()
 
+    def checked_document(self, row, mode, suppressed):
+        """Read only a current, visible revision matching its indexed content."""
+        current = self.reader.read(row["id"], kind=row["kind"], with_evidence=False)
+        if not current["readable"]:
+            suppressed[current["status"]] += 1
+            return None
+        if mode == "surface" and not current["surface_state"]["can_surface"]:
+            suppressed.update(current["surface_state"]["reasons"])
+            return None
+        if content_stamp(current["document"]) != row["stamp"]:
+            suppressed["stale_content_rebuild_required"] += 1
+            return None
+        return current
+
     def search(self, query, *, kind=None, mode="surface", limit=10, with_evidence=False,
                query_embedding=None, min_cosine=None, use_passages=False, candidate_ids=None):
         """Return current eligible objects, not proof of successful injection.
@@ -272,15 +286,8 @@ class Search:
                 if row["kind"] not in ({kind} if kind else {"event", "scene"}):
                     continue
                 result["candidates"] += 1
-                current = self.reader.read(row["id"], kind=row["kind"], with_evidence=False)
-                if not current["readable"]:
-                    suppressed[current["status"]] += 1
-                    continue
-                if mode == "surface" and not current["surface_state"]["can_surface"]:
-                    suppressed.update(current["surface_state"]["reasons"])
-                    continue
-                if content_stamp(current["document"]) != row["stamp"]:
-                    suppressed["stale_content_rebuild_required"] += 1
+                current = self.checked_document(row, mode, suppressed)
+                if current is None:
                     continue
                 if len(result["items"]) < limit:
                     if with_evidence:
