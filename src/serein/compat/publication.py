@@ -4,7 +4,6 @@ import asyncio
 import json
 from pathlib import Path
 
-from ..adapters.embedding import EmbeddingClient
 from ..deployment import identity
 from ..recall.routing import validate_routes
 from ..semantic_setup import render_example
@@ -15,6 +14,7 @@ from .germany.domain_policy import DomainRecallPolicy
 
 class RouteEmbedding:
     def __init__(self,settings):
+        from ..adapters.embedding import EmbeddingClient
         self.client=EmbeddingClient(settings.database,settings.index,**settings.embedding)
         self.model=self.client.profile['model']
         self.query_instruction=self.client.profile['query_instruction']

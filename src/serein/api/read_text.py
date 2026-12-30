@@ -119,6 +119,9 @@ def recall_text(result: dict[str, Any], *, with_evidence: bool) -> str:
                 lines.extend(comment_lines(obj))
                 lines.extend(source_lines(obj.get("evidence") or [], with_evidence=with_evidence))
                 lines.append("[/memory_details]")
+        if result.get("lookup_rerank_error"):
+            # Keep the contiguous typed-card prefix readable by receipt parsers.
+            lines.append("Lookup ranking unavailable. Showing the original retrieval order.")
         status = str(result.get("status") or "no_match")
         if status == "use_narrative_reader":
             lines.append("This request needs a Narrative lookup. Use find_arc(query=...) first.")

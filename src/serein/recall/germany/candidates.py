@@ -7,7 +7,7 @@ from .memory_recall.typed_candidate_shadow import build_scene_lane,build_event_l
 
 class CandidateGateway(GatewayService):
 
-    def collect_signals(self, query: str, query_embedding: list[float]) -> dict[str, Any]:
+    def collect_signals(self, query: str, query_embedding: list[float], *, entity_scope=None) -> dict[str, Any]:
         if not getattr(self, 'passage_candidate_shadow_enabled', False):
             return {'status': 'disabled', 'decision_applied': False, 'live_injection_enabled': False}
         required = ('passage_shadow_index', 'cue_passage_shadow_index', 'fact_event_lexical_shadow_index', 'fact_event_semantic_index')
@@ -16,7 +16,8 @@ class CandidateGateway(GatewayService):
         catalog = getattr(self, '_passage_candidate_shadow_catalog', {})
         global_scene_ids = {item_id for item_id, row in catalog.items() if row.get('owner_kind') == 'scene'}
         global_event_ids = {item_id for item_id, row in catalog.items() if row.get('owner_kind') == 'event'}
-        entity_scope = self.observed_entity_shadow_index.resolve_query(query) if hasattr(self, 'observed_entity_shadow_index') else {'status': 'unavailable', 'operator': 'none', 'retrieval_allowed': False, 'decision_applied': False}
+        if entity_scope is None:
+            entity_scope = self.observed_entity_shadow_index.resolve_query(query) if hasattr(self, 'observed_entity_shadow_index') else {'status': 'unavailable', 'operator': 'none', 'retrieval_allowed': False, 'decision_applied': False}
         scope_status = str(entity_scope.get('status') or '')
         scope_operator = str(entity_scope.get('operator') or 'none')
         scope_arc_key = str((entity_scope.get('scope_anchor') or {}).get('arc_key') or '')

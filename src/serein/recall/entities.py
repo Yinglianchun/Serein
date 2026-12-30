@@ -1,6 +1,6 @@
 """Entity handles grounded in current bound snapshots, never Arc membership."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 from pathlib import Path
 import re
@@ -11,6 +11,12 @@ from ..core.store import digest, encode
 from .index import Search, content_stamp
 from .scene import domain_rejection
 from ..tagging_entities import current_entities
+
+
+def has_annotations(doc):
+    """An empty or invalidated annotation must not revive guesses from older evidence."""
+    meta = doc['metadata']
+    return 'entity_extraction_version' in meta or 'tagged_entities' in meta
 
 
 def key(text):
@@ -79,7 +85,11 @@ def rebuild_entities(settings, *, legacy_rows=(), document_ids=None):
                         start,end=support['name_start'],support['name_end']
                         supports[(support['source_id'],start,end)]={**support,'start_offset':start,'end_offset':end}
                     found[key(entity['name'])]={'text':entity['name'],'explicit':True,'model_validated':True,'supports':supports}
-                for source in evidence.values():
+                if has_annotations(obj['document']):
+                    sources = ()
+                else:
+                    sources = evidence.values()
+                for source in sources:
                     matches=[(m.start(),m.end(),m.group(),False) for m in matcher.finditer(source['content'])] if matcher else []
                     matches += [(m.start(1),m.end(1),m.group(1),True) for m in re.finditer(r'《([^》\n]{2,80})》',source['content'])]
                     for start,end,text,explicit in matches:
@@ -103,22 +113,63 @@ def rebuild_entities(settings, *, legacy_rows=(), document_ids=None):
 
 
 def candidates(search, query, policy, limit=50):
-    if not search.has_entities: return []
-    names=search.conn.execute('SELECT DISTINCT entity_key,text FROM entity_observations ORDER BY entity_key').fetchall()
-    matched=[row['entity_key'] for row in names if re.search(pattern(row['text']),query.text,re.IGNORECASE)]
-    found={}
-    for entity in matched:
-        for row in search.conn.execute('SELECT * FROM entity_observations WHERE entity_key=? ORDER BY document_id',(entity,)):
-            obj=search.reader.read(row['document_id'],with_evidence=True)
-            if not obj['readable'] or (query.mode=='surface' and not obj['surface_state']['can_surface']): continue
-            doc=obj['document']
-            if content_stamp(doc)!=row['stamp'] or evidence_stamp(obj['evidence'])!=row['evidence_stamp']: continue
-            ref=doc['kind']+':'+doc['id']
-            # Delivery cooldown belongs after winner selection; filtering here
-            # could promote lower-ranked entity candidates into vacated slots.
-            if ref in query.exclude_ids or doc['id'] in query.exclude_ids: continue
-            if domain_rejection(doc,query,policy): continue
-            if doc['id'] not in found and len(found)>=limit: continue
-            hit=found.setdefault(doc['id'],{'id':doc['id'],'kind':doc['kind'],'score':None,'method':'entity','object':{**obj,'evidence':[]},'entity_handles':[]})
-            hit['entity_handles'].append({'text':row['text'],'support_count':len(json.loads(row['supports_json']))})
-    return list(found.values())
+    if not search.has_entities or limit <= 0: return []
+    names = search.conn.execute('SELECT DISTINCT entity_key FROM entity_observations')
+    text = key(query.text)
+    owners = defaultdict(list)
+    for name, in names:
+        if not name or name not in text or not re.search(pattern(name), text):
+            continue
+        for row in search.conn.execute('SELECT * FROM entity_observations WHERE entity_key=?', (name,)):
+            if not policy.tagged_entities_only or row['origin'] == 'model_validated':
+                owners[row['document_id']].append(row)
+
+    # Read an owner only once even when several of its names matched.
+    found = []
+    for owner in sorted(owners, key=lambda k: (-len(owners[k]), k)):
+        obj = search.reader.read(owner, with_evidence=True)
+        if not obj['readable'] or (query.mode == 'surface' and not obj['surface_state']['can_surface']):
+            continue
+        doc = obj['document']
+        # Delivery cooldown belongs after winner selection.
+        if owner in query.exclude_ids or doc['kind'] + ':' + owner in query.exclude_ids:
+            continue
+        if domain_rejection(doc, query, policy):
+            continue
+        stamp, bound = content_stamp(doc), evidence_stamp(obj['evidence'])
+        annotated = has_annotations(doc)
+        valid = {item['key'] for item in current_entities(search.reader.store, doc)} if annotated else set()
+        handles = []
+        for row in owners[owner]:
+            if stamp != row['stamp'] or bound != row['evidence_stamp']:
+                continue
+            if row['origin'] == 'model_validated':
+                if row['entity_key'] not in valid:
+                    continue
+            elif annotated:
+                continue
+            handles.append({'text': row['text'], 'support_count': len(json.loads(row['supports_json']))})
+        if handles:
+            found.append({'id': owner, 'kind': doc['kind'], 'score': None, 'method': 'entity',
+                          'object': {**obj, 'evidence': []}, 'entity_handles': handles})
+            if len(found) >= limit:
+                break
+    return found
+
+
+def current_matches(snapshot, query):
+    """Match annotations on eligible owners, rechecking bindings only when the name matches."""
+    text = key(query.text)
+    matches = []
+    for owner, obj in snapshot.objects.items():
+        doc = obj['document']
+        names = {item['key'] for item in doc['metadata'].get('tagged_entities') or []
+                 if isinstance(item, dict) and isinstance(item.get('key'), str) and item['key']
+                 and item['key'] in text and re.search(pattern(item['key']), text)}
+        if not names:
+            continue
+        for item in current_entities(snapshot.search.reader.store, doc):
+            if item['key'] in names:
+                matches.append({'owner_kind': doc['kind'], 'owner_id': owner, 'entity': item['name'],
+                                'confidence_basis': 'model_validated', 'scope_eligible': item.get('scope_role') != 'local'})
+    return matches

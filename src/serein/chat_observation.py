@@ -10,7 +10,8 @@ def recall_summary(result):
         'semantic_recall_debug': {key: route[key] for key in ('route', 'action', 'confidence', 'score', 'reason') if key in route},
         'prepared_items': [{key: card[key] for key in ('id', 'title', 'source_kind', 'score') if key in card}
                            for card in result.get('cards', [])],
-        'recall_diagnostics': {key:result[key] for key in ('status','reason','suppressed','reranker_error','pre_cooldown_selected_refs') if key in result},
+        'recall_diagnostics': {key:result[key] for key in ('status','reason','suppressed','reranker_error',
+                                                                      'surface_ranker','choice_ms','pre_cooldown_selected_refs') if key in result},
         'candidate_count': (result.get('candidate_retrieval') or {}).get('candidate_count', len(result.get('candidates', []))),
     }
 

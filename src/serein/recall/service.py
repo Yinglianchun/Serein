@@ -10,6 +10,44 @@ from .query import Query
 from . import admission, arc, event, scene
 
 
+def _rerank_lookup(reranker, query, hits, budget, result):
+    """Order a bounded prefix. Never use automatic thresholds or send archived prose."""
+    import math
+    from .reranker_input import memory_document
+
+    positions, documents = [], []
+    for i, hit in enumerate(hits[:budget]):
+        obj = hit['object']
+        if not obj['surface_state']['can_surface']:
+            continue
+        doc = obj['document']
+        passages = []
+        if passage := hit.get('passage'):
+            start, end = passage['start_offset'], passage['end_offset']
+            passages.append({**passage, 'text': doc['body_md'][start:end]})
+        positions.append(i)
+        documents.append({'ref': f"{hit['kind']}:{hit['id']}", 'title': doc['title'], 'body': '',
+                          'rerank_text': memory_document(doc, passages)})
+    if len(documents) < 2:
+        return
+    try:
+        scores = reranker(query, documents)
+        ranked = []
+        for i, document in zip(positions, documents):
+            score = scores[document['ref']]
+            if type(score) not in (float, int) or not math.isfinite(score) or not 0 <= score <= 1:
+                raise ValueError('Invalid lookup score')
+            ranked.append({**hits[i], 'rerank_score': score})
+    except (ValueError, KeyError, TypeError, OverflowError, TimeoutError) as error:
+        from ..adapters.reranker import RerankerProviderError
+        result['lookup_rerank_error'] = (error.code if isinstance(error, RerankerProviderError)
+                                         else 'provider_score_unavailable')
+        return
+    ranked.sort(key=lambda hit: -hit['rerank_score'])
+    for i, hit in zip(positions, ranked):
+        hits[i] = hit
+
+
 class Recall:
     def __init__(self, settings, *, reranker=None):
         self.settings = settings
@@ -147,12 +185,15 @@ class Recall:
                 result["candidates"].append({"id": hit["id"], "kind": hit["kind"], "disposition": disposition,
                                              "reason": reason, "retrieval_method": hit["method"],
                                              **({'entity_handles':hit['entity_handles']} if hit.get('entity_handles') else {})})
-        # Interleave ranked lanes; never sort Event scores against Scene scores.
+        # Interleave before any optional scoring on a common scale.
         merged = []
         for position in range(max(map(len, admitted.values()), default=0)):
             for kind in ("event", "scene"):
                 if position < len(admitted[kind]):
                     merged.append(admitted[kind][position])
+        if (self.policy.rerank_lookup and mode == "lookup" and method == "semantic"
+                and intent == "direct" and self.reranker and len(merged) > 1):
+            _rerank_lookup(self.reranker, text, merged, self.policy.direct_pool_limit, result)
         ordered = arc.order_materials(merged, intent)
         if intent in {"latest", "progress", "timeline"}:
             rejected["not_selected_by_date"] += len(merged) - len(ordered)
