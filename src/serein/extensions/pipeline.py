@@ -327,22 +327,26 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                         omitted_today.update(entry.get('deferred_source_message_ids') or [])
                 if {item['id'] for item in stable}.intersection(omitted_today):
                     continue
+                from .pipeline_recovery import aligned_prefix
+                data={'scope':scope,'messages':stable,'parked':parked,'routing_messages':eligible}
+                verified={}
+                try:
+                    aligned=aligned_prefix(store,data,policy,verified)
+                except (AttributeError,IndexError,KeyError,TypeError,ValueError):
+                    aligned=None  # Normal recovery reports invalid evidence on the original range.
                 with latest.identity_scope(identity(database)):
                     routing_error=None
                     try:
                         tracks,ordinal=track_state.load_tracks(store,source,session,eligible[0]['id'],task_message,
-                                                               lookback_days=policy.get('track_lookback_days',3))
+                            lookback_days=policy.get('track_lookback_days',3),_verified_frames=verified)
                     except RoutingRecoveryError as error:
                         tracks=[];ordinal=track_state.next_ordinal(scope,[{'track_id':row[0]} for row in store.conn.execute('SELECT id FROM pipeline_tracks')])
                         routing_error=str(error)
                 recent=_recent_context(store.conn,eligible[0])
-                data={'contract':CONTRACT,'runtime_revision':runtime_revision(),'input_policy':policy,'messages':stable,'parked':parked,'routing_messages':eligible,'tracks':tracks,'next_track_ordinal':ordinal,'scope':scope,'source':source,'recent':recent,'day':watermark.date().isoformat(),'settlement_watermark':watermark.isoformat()}
+                data.update(contract=CONTRACT,runtime_revision=runtime_revision(),input_policy=policy,tracks=tracks,
+                            next_track_ordinal=ordinal,source=source,recent=recent,day=watermark.date().isoformat(),
+                            settlement_watermark=watermark.isoformat())
                 if routing_error:data['routing_evidence_error']=routing_error
-                from .pipeline_recovery import aligned_prefix
-                try:
-                    aligned=aligned_prefix(store,data,policy)
-                except (AttributeError,IndexError,KeyError,TypeError,ValueError):
-                    aligned=None  # Normal cache recovery reports invalid evidence on the original range.
                 if aligned:data.update(aligned)
                 key='pipeline:'+digest(encode(data))
                 existing=store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(key,)).fetchone()
@@ -410,12 +414,15 @@ def cached_route_result(database,data):
     """Turn only a complete, bounded cache hit into a normalized batch result."""
     expected=[item['id'] for item in data['routing_messages']]
     with Store(database,read_only=True) as store:
-        rows=[store.conn.execute('SELECT route_json FROM pipeline_routes WHERE raw_id=?',(key,)).fetchone() for key in expected]
-        # A removed cache row may still have an intact recorded producer.
-        rows=[row or store.conn.execute('SELECT route_json FROM pipeline_route_provenance WHERE raw_id=?',(key,)).fetchone() for key,row in zip(expected,rows)]
-        if not rows or not all(rows):
-            from .pipeline_recovery import _crosses_frame, RANGE_ERROR
-            if data.get('aligned_route_end') or (expected and _crosses_frame(store.conn,expected)):
+        # Keep input order and fall back to the original receipt for missing cache rows.
+        rows=store.conn.execute("""
+            SELECT coalesce(r.route_json,v.route_json) FROM json_each(?) k
+            LEFT JOIN pipeline_routes r ON r.raw_id=k.value
+            LEFT JOIN pipeline_route_provenance v ON v.raw_id=k.value ORDER BY k.key""",
+            (encode(expected),)).fetchall()
+        if not rows or any(row[0] is None for row in rows):
+            from .pipeline_recovery import _any_crossing_job, RANGE_ERROR
+            if data.get('aligned_route_end') or (expected and _any_crossing_job(store.conn,expected)):
                 raise RoutingRecoveryError(RANGE_ERROR)
             return None
         try:assignments=[json.loads(row[0]) for row in rows]
@@ -519,10 +526,13 @@ def mark_needs_repair(database,batch,error,*,settlement=False):
     return detail
 
 
-def router_jobs(database,batch):
+def router_jobs(database,batch,*,limit=None):
     with Store(database,read_only=True) as store:
         rows=[dict(row) for row in store.conn.execute(
-            "SELECT * FROM pipeline_jobs WHERE batch_id=? AND role LIKE 'track_router%' ORDER BY rowid",(batch['id'],))]
+            "SELECT * FROM pipeline_jobs WHERE batch_id=? AND role LIKE 'track_router%' LIMIT ?",
+            (batch['id'], -1 if limit is None else limit+1))]
+    if limit is not None and len(rows)>limit:
+        raise RoutingRecoveryError('route history exceeds bounded job recovery limit')
     indexed=[]
     for row in rows:
         match=re.fullmatch(r'track_router:([0-9]+)',row['role'])
@@ -535,7 +545,14 @@ def router_jobs(database,batch):
     return [row for _,row in indexed]
 
 
-def _router_prefix(data,request,cursor):
+def _router_boundaries(messages):
+    boundaries={0};end=0
+    for unit in iter_dialogue_units(messages):
+        end+=len(unit);boundaries.add(end)
+    return boundaries
+
+
+def _router_prefix(data,request,cursor,boundaries):
     messages=request.get('messages')
     if not isinstance(messages,list) or not messages or not all(isinstance(m,dict) for m in messages):
         raise RoutingRecoveryError('frozen Router request has no valid message prefix')
@@ -548,9 +565,6 @@ def _router_prefix(data,request,cursor):
             or not isinstance(request.get('active_tracks'),list)
             or type(request.get('next_track_ordinal')) is not int or request['next_track_ordinal']<1):
         raise RoutingRecoveryError('invalid frozen Router request contract/cards/ordinal')
-    boundaries={0};end=0
-    for unit in dialogue_units(data['routing_messages']):
-        end+=len(unit);boundaries.add(end)
     if cursor not in boundaries or cursor+len(messages) not in boundaries:
         raise RoutingRecoveryError('frozen Router frame splits a dialogue unit')
     proof=request.get('routing_frame')
@@ -568,7 +582,12 @@ def _router_prefix(data,request,cursor):
 def router_recent(prior,messages):
     first=messages[0]
     limit=datetime.fromisoformat(first['created_at'])
-    return [m for m in prior if m['id']<first['id'] and datetime.fromisoformat(m['created_at'])<=limit][-6:]
+    recent=[]
+    for m in reversed(prior):
+        if m['id']<first['id'] and datetime.fromisoformat(m['created_at'])<=limit:
+            recent.append(m)
+            if len(recent)==6:break
+    return recent[::-1]
 
 
 def assert_router_state(data,request,cards,ordinal,prior):
@@ -587,12 +606,13 @@ async def route_batch(database,batch,data,runner):
     cards=list(data['tracks']);assignments=[]
     ordinal=data.get('next_track_ordinal',track_state.next_ordinal(data['scope'],cards))
     prior=list(data['recent']);cursor=0
+    boundaries=_router_boundaries(data['routing_messages'])
     for index,row in enumerate(frozen):
         try:request=json.loads(row['request_json'])
         except (TypeError,ValueError) as error:
             raise RoutingRecoveryError('invalid frozen Router request JSON: '+row['id']) from error
         if not isinstance(request,dict):raise RoutingRecoveryError('invalid frozen Router request: '+row['id'])
-        block=_router_prefix(data,request,cursor)
+        block=_router_prefix(data,request,cursor,boundaries)
         assert_router_state(data,request,cards,ordinal,prior)
         output=await job(database,batch,request,row['role'],runner)
         try:
@@ -612,7 +632,7 @@ async def route_batch(database,batch,data,runner):
             track_state.assert_before(store,cards,block[0]['id'],routed_ids=routed_ids)
         request=request_for(database,prompt_batch,'track_router')
         output=await job(database,batch,request,f'track_router:{index}',runner)
-        block=_router_prefix(data,request,cursor)
+        block=_router_prefix(data,request,cursor,boundaries)
         routed,updates,ordinal=normalize_event_track_message_output(output,block,request['active_tracks'],
             session_id=data['scope'],next_track_ordinal=request['next_track_ordinal'])
         with latest.identity_scope(identity(database)):
