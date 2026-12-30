@@ -1,5 +1,12 @@
 # Serein
 
+> [!WARNING]
+> **旧发行包已弃用** · `v0.1.0-rc64`、`v0.1.0-rc65`、`v0.1.0-rc66` 及更早版本仅供历史留档。请勿从 Tags 下载旧包安装。
+>
+> **首次安装** → [新版安装教程](docs/deployment-guide.md) · 使用 `main` 分支，按系统选择 Windows、Linux / VPS 或安卓 Termux。
+>
+> **已有记忆库** → [旧版原地更新教程](#旧版原地更新) · 保留原安装目录，无需重新导入记忆。
+
 **[更新与问题日志](docs/issue-history.md)** · [排错指南](docs/troubleshooting.md) · [反馈问题](https://github.com/Yinglianchun/Serein/issues)
 
 <a href="https://github.com/DasterProkio/awesome-ai-companion">
@@ -252,7 +259,16 @@ Zeabur 用户见 [手动部署参考](docs/deploy-zeabur.md)；按当前两服�
 
 升级兼容：只配置 Scene Linker 的旧安装继续使用已准备的语义路由，无须手工补 Live Policy 发布文件；已有正式发布策略优先生效。更新后及菜单 4「查看状态」会本地校验路由、向量配置与 domain 策略，不调用模型。详见[升级后的检索校验](docs/interactive-install.md#升级后的检索校验)。
 
-先下载并解压发行目录，再在该目录运行：
+### 新版安装
+
+按[部署指南](docs/deployment-guide.md)准备 Git、Python 和运行环境。首次安装请在准备存放 Serein 的目录中执行以下命令。已有实例请直接看[旧版原地更新](#旧版原地更新)。
+
+```sh
+git clone --branch main https://github.com/Yinglianchun/Serein.git
+cd Serein
+```
+
+也可以[下载 main 源码 ZIP](https://github.com/Yinglianchun/Serein/archive/refs/heads/main.zip)，解压后进入含 `scripts` 和 `release-files.json` 的目录，跳过上面两行。按系统运行下列脚本，选择菜单 **1**，再按提示选择部署环境和安装方式。
 
 **Windows · PowerShell**
 
@@ -266,7 +282,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\one_click.ps1
 bash scripts/one_click.sh
 ```
 
-脚本提供 Docker 和 Python + Node 直跑路线，处理页面登录、安装构建、服务启动与维护。首次运行会尝试注册 **`se`**；之后在对应发行目录输入 `se`，即可打开管理菜单，已有同名命令不会被覆盖。
+脚本提供 Docker 和 Python + Node 直跑路线，处理页面登录、安装构建、服务启动与维护。首次运行会尝试注册 **`se`**；之后在对应安装目录输入 `se`，即可打开管理菜单，已有同名命令不会被覆盖。
 
 | 环境 | 需要提前准备 |
 | --- | --- |
@@ -300,9 +316,22 @@ OAuth 按规范只在 HTTPS 域名（或本机 localhost）上授权；直接使
 
 聊天接入只需 Base URL 和 Gateway Key。客户端可选 Chat Completions 或 OpenAI Responses。若上游要求通过 Responses 同时使用推理和工具，在客户端切换聊天协议，并在 Serein 选择支持 Responses 的上游模型。有能力自动传窗口 ID 的客户端可用 `X-Serein-Window-ID` 区分续接会话。网关自动召回冷却和心绪由实例共用。开启开窗续接后，可自选带入最近 1–50 条原话；“最近原话”和“尚未整理的原话”互斥，打开一个会关闭另一个。命令方式在经过网关的聊天中发送 `/resume`，也可以在指令后接上想聊的话；MCP 方式调用 `resume` 并读完全部分页。两个入口可独立开启或同时开启，侧栏“换窗”可预览资料。[模型与客户端配置](docs/model-settings.md)
 
+### 旧版原地更新
+
+先安装 Git，重新打开终端，进入**原实例目录**（应能看到 `scripts` 和 `deploy/config.toml`）。保留原目录，另存自己改过的源码。解压安装的目录不用执行 `git init`，也不要用新包直接覆盖。
+
+运行 `se`，按菜单上的文字判断更新方式。没有 `se` 命令时，在原目录运行上方对应系统的启动脚本即可查看菜单。
+
+| 看到的菜单 | 怎样更新 |
+| --- | --- |
+| **1 · 拉取上游代码并重建**（rc66 或已接入新版更新） | 选 **1**，核对上游提交，保留默认的「先备份再更新」。 |
+| **11 · 检查上游更新并安装**、仍在下载发行包，或没有以上更新选项（常见于 rc65 及更早版本） | 退出菜单，按[一次性引导教程](docs/interactive-install.md#自动拉取上游更新)在原目录运行对应系统的命令，选择「先备份再更新」。只需接入一次。 |
+
+更新成功后重新运行 `se`，进入 **4 → 2** 查看服务状态。以后用菜单 **1** 更新。若已部署却只看到「全新安装／旧库迁移」，请先核对安装路径，避免误装新实例。
+
 ### 导入、备份与升级
 
-进入安装目录运行 `se`，选择 **1 · 拉取上游代码并重建**：用 Git 拉取 `main` 的最新提交，准备完成后停止本实例、按选择备份、更新源码并重新构建启动。无需发布 Release 或发行包；已成功安装同一提交时不重复构建。数据、配置、Key 和用户自建文件保留，Git 拉取失败不会停服。首次安装时，菜单 1 提供全新安装与旧库迁移引导。旧下载包脚本需一次性接入，详见[自动拉取上游更新](docs/interactive-install.md#自动拉取上游更新)。
+进入安装目录运行 `se`，选择 **1 · 拉取上游代码并重建**：用 Git 拉取 `main` 的最新提交，准备完成后停止本实例、按选择备份、更新源码并重新构建启动。无需发布 Release 或发行包；已成功安装同一提交时不重复构建。数据、配置、Key 和用户自建文件保留，Git 拉取失败不会停服。首次安装时，菜单 1 提供全新安装与旧库迁移引导。使用旧菜单时，请先看[旧版原地更新](#旧版原地更新)。
 
 网页支持聊天记录、Operit 记忆备份，以及 **64 MiB 以内的旧 Ombre tar / tar.gz 备份**。也可输入运行 Serein 的机器上的旧库路径，预览后在浏览器一键导出所选旧库 ZIP。先预览再确认，后台进度可暂停、续跑；旧边只用程序规则转换为五种关系；不确定项保留原记录并报告，不生成泛“相关”边。早期版本未正确转换的旧边，可在一键菜单 **8 · 旧边转换补救** 单独补跑，详见[补救说明](docs/interactive-install.md#旧边转换补救)。旧“自我锚点”正文不迁入，心绪状态与备忘照旧，流动的“自我”由窗影承接。[导入格式](docs/file-imports.md)
 
